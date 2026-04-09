@@ -4,3 +4,8 @@ src-tauri/target/
 backend/__pycache__/
 backend/*.db
 backend/*.sqlite3
+.env
+.env.*
+**/.env
+**/.env.*
+**/config.local.json
