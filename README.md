@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # CTRL+YOU
 
 CTRL+YOU is a Tauri + React troubleshooting app with a FastAPI backend.
@@ -72,3 +73,6 @@ npm run dev
 
 - The backend uses SQLite and stores data locally in `backend/ctrl_you.db`.
 - The frontend still has a small local fallback for analysis/chat views if the API is down, but the main flow is now backend-driven.
+=======
+# AI_Based_Troubleshooter
+>>>>>>> 100e20888c29085b730b33ab992f905b508d7c04
