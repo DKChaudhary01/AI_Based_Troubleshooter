@@ -1,0 +1,140 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* ── Base reset ── */
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html, body, #root {
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+}
+
+body {
+  background-color: #0A0C10;
+  color: #E8ECF4;
+  font-family: 'DM Sans', sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* ── Scrollbar styling ── */
+::-webkit-scrollbar {
+  width: 4px;
+  height: 4px;
+}
+::-webkit-scrollbar-track {
+  background: #0F1117;
+}
+::-webkit-scrollbar-thumb {
+  background: #1E2433;
+  border-radius: 2px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #00F5D4;
+}
+
+/* ── Selection ── */
+::selection {
+  background: rgba(0, 245, 212, 0.2);
+  color: #00F5D4;
+}
+
+/* ── Terminal cursor blink ── */
+.cursor::after {
+  content: '█';
+  animation: blink 1s step-end infinite;
+  color: #00F5D4;
+  font-size: 0.8em;
+}
+
+/* ── Glow effects ── */
+.glow-cyan {
+  box-shadow: 0 0 15px rgba(0, 245, 212, 0.2), 0 0 40px rgba(0, 245, 212, 0.05);
+}
+.glow-cyan-text {
+  text-shadow: 0 0 20px rgba(0, 245, 212, 0.6);
+}
+.glow-red {
+  box-shadow: 0 0 15px rgba(255, 77, 77, 0.2), 0 0 40px rgba(255, 77, 77, 0.05);
+}
+
+/* ── Grid bg ── */
+.bg-grid {
+  background-image: linear-gradient(rgba(0, 245, 212, 0.03) 1px, transparent 1px),
+                    linear-gradient(90deg, rgba(0, 245, 212, 0.03) 1px, transparent 1px);
+  background-size: 40px 40px;
+}
+
+/* ── Scanline overlay ── */
+.scanlines::before {
+  content: '';
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background: repeating-linear-gradient(
+    0deg,
+    transparent,
+    transparent 2px,
+    rgba(0, 0, 0, 0.03) 2px,
+    rgba(0, 0, 0, 0.03) 4px
+  );
+  pointer-events: none;
+  z-index: 9999;
+}
+
+/* ── Card base ── */
+.card {
+  background: #13161E;
+  border: 1px solid #1E2433;
+  border-radius: 8px;
+}
+
+/* ── Animate slide-up ── */
+.animate-slide-up {
+  animation: slideUp 0.35s ease-out both;
+}
+
+@keyframes slideUp {
+  from { opacity: 0; transform: translateY(12px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+
+/* ── Severity badges ── */
+.badge-critical { background: rgba(255,77,77,0.12); color: #FF4D4D; border: 1px solid rgba(255,77,77,0.3); }
+.badge-warning  { background: rgba(255,209,102,0.12); color: #FFD166; border: 1px solid rgba(255,209,102,0.3); }
+.badge-info     { background: rgba(59,130,246,0.12); color: #3B82F6; border: 1px solid rgba(59,130,246,0.3); }
+.badge-success  { background: rgba(6,214,160,0.12); color: #06D6A0; border: 1px solid rgba(6,214,160,0.3); }
+
+/* ── Typing animation ── */
+@keyframes typing {
+  from { width: 0 }
+  to   { width: 100% }
+}
+
+.type-in {
+  overflow: hidden;
+  white-space: nowrap;
+  animation: typing 0.6s steps(30, end) forwards;
+}
+
+/* ── Loading dots ── */
+.loading-dots span {
+  animation: dot-blink 1.4s infinite;
+  opacity: 0;
+}
+.loading-dots span:nth-child(1) { animation-delay: 0s; }
+.loading-dots span:nth-child(2) { animation-delay: 0.2s; }
+.loading-dots span:nth-child(3) { animation-delay: 0.4s; }
+
+@keyframes dot-blink {
+  0%, 80%, 100% { opacity: 0; }
+  40%            { opacity: 1; }
+}

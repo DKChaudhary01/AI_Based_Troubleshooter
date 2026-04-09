@@ -1,0 +1,103 @@
+{
+  "issues": [
+    {
+      "signature": "performance_startup",
+      "category": "performance",
+      "issue": "High boot time and slow startup",
+      "solution": "Disable non-essential startup apps from Task Manager and reboot."
+    },
+    {
+      "signature": "network_no_internet",
+      "category": "network",
+      "issue": "Wi-Fi connected but no internet",
+      "solution": "Run ipconfig /flushdns and ipconfig /renew."
+    },
+    {
+      "signature": "network_dns",
+      "category": "network",
+      "issue": "DNS server not responding",
+      "solution": "Run netsh winsock reset then restart the PC."
+    },
+    {
+      "signature": "performance_slow",
+      "category": "performance",
+      "issue": "System is very slow",
+      "solution": "Disable heavy startup apps and clear temporary files."
+    },
+    {
+      "signature": "performance_cpu",
+      "category": "performance",
+      "issue": "CPU usage always high",
+      "solution": "Find high CPU process in Task Manager and stop non-essential ones."
+    },
+    {
+      "signature": "software_crash",
+      "category": "software",
+      "issue": "Application keeps crashing",
+      "solution": "Update or reinstall the app and install pending Windows updates."
+    },
+    {
+      "signature": "boot_bsod",
+      "category": "boot",
+      "issue": "Blue screen error during startup",
+      "solution": "Run sfc /scannow and update problematic drivers."
+    },
+    {
+      "signature": "storage_low",
+      "category": "storage",
+      "issue": "Disk space is very low",
+      "solution": "Delete temp files and uninstall unused software."
+    },
+    {
+      "signature": "drivers_missing",
+      "category": "drivers",
+      "issue": "Missing drivers or devices with driver problems",
+      "examples": [
+        "check missing drivers",
+        "find missing drivers",
+        "unknown device in device manager",
+        "driver not installed",
+        "show devices with driver errors"
+      ],
+      "keywords": [
+        "driver",
+        "drivers",
+        "device manager",
+        "unknown device",
+        "missing"
+      ],
+      "solution": {
+        "label": "Check devices with driver problems",
+        "kind": "powershell",
+        "command": "$bad = Get-CimInstance Win32_PnPEntity | Where-Object { $_.ConfigManagerErrorCode -ne 0 }; if ($bad) { $bad | Select-Object Name, DeviceID, ConfigManagerErrorCode | Format-Table -AutoSize | Out-String -Width 220 } else { Write-Output 'No devices with missing/problem drivers found.' }",
+        "requires_admin": false,
+        "reason": "List devices reporting driver or configuration errors."
+      }
+    },
+    {
+      "signature": "hardware_temp",
+      "category": "hardware",
+      "issue": "Check CPU or GPU temperature",
+      "examples": [
+        "check gpu and cpu temperature",
+        "show cpu temp",
+        "show gpu temp",
+        "temperature of cpu"
+      ],
+      "keywords": [
+        "temperature",
+        "temp",
+        "cpu",
+        "gpu",
+        "thermal"
+      ],
+      "solution": {
+        "label": "Check system thermal zone temperatures",
+        "kind": "powershell",
+        "command": "$temps = Get-CimInstance -Namespace root/wmi -ClassName MSAcpi_ThermalZoneTemperature -ErrorAction SilentlyContinue; if ($temps) { $temps | ForEach-Object { '{0}: {1} C' -f $_.InstanceName, [math]::Round(($_.CurrentTemperature - 2732) / 10, 1) } } else { Write-Output 'No thermal zone temperatures exposed by firmware on this PC.' }",
+        "requires_admin": false,
+        "reason": "Read thermal zone temperatures exposed by ACPI firmware."
+      }
+    }
+  ]
+}

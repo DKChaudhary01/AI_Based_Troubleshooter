@@ -1,0 +1,5 @@
+INFO:     127.0.0.1:52999 - "GET /health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:52999 - "GET /assistant/status HTTP/1.1" 200 OK
+INFO:     127.0.0.1:52999 - "POST /assistant/chat HTTP/1.1" 200 OK
+INFO:     127.0.0.1:52999 - "POST /analyze-error HTTP/1.1" 200 OK
+INFO:     127.0.0.1:52999 - "POST /fix-plan HTTP/1.1" 200 OK

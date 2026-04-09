@@ -1,0 +1,25 @@
+[package]
+name = "ctrl-you"
+version = "0.1.0"
+description = "CTRL+YOU – AI-Based Troubleshooter"
+authors = ["Your Name"]
+license = "MIT"
+repository = ""
+default-run = "ctrl-you"
+edition = "2021"
+rust-version = "1.70"
+
+[build-dependencies]
+tauri-build = { version = "1.5", features = [] }
+
+[dependencies]
+serde_json = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+tauri = { version = "1.6", features = [
+  "api-all",
+  "system-tray",
+  "global-shortcut-all",
+] }
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]
