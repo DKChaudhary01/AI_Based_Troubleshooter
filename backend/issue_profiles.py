@@ -1,5 +1,6 @@
 ﻿from __future__ import annotations
 
+import re
 from typing import Any
 
 ISSUE_PROFILES: dict[str, dict[str, Any]] = {
@@ -26,7 +27,18 @@ ISSUE_PROFILES: dict[str, dict[str, Any]] = {
         "language": "Installer",
         "severity": "warning",
         "confidence": 91,
-        "keywords": ["dll", "vcruntime", "msvcp", "0xc000007b", "side-by-side", "runtime", "visual c++"],
+        "keywords": [
+            "dll",
+            "vcruntime",
+            "msvcp",
+            "0xc000007b",
+            "side-by-side",
+            "runtime",
+            "visual c++",
+            "entry point not found",
+            "procedure entry point",
+            "dynamic link library",
+        ],
         "explanation": (
             "Windows is reporting a missing or incompatible runtime component. This usually means the app depends on "
             "Visual C++ or another shared runtime that is not installed correctly."
@@ -131,7 +143,22 @@ ISSUE_PROFILES: dict[str, dict[str, Any]] = {
         "language": "Storage",
         "severity": "info",
         "confidence": 83,
-        "keywords": ["disk full", "storage full", "low disk", "not enough space", "temp files", "c drive full"],
+        "keywords": [
+            "disk full",
+            "storage full",
+            "low disk",
+            "low disk space",
+            "not enough space",
+            "out of space",
+            "running out of space",
+            "storage almost full",
+            "disk space",
+            "c drive full",
+            "c drive is full",
+            "local disk c",
+            "system drive full",
+            "temp files",
+        ],
         "explanation": (
             "Windows is running low on local storage, which can block installers, updates, and general performance."
         ),
@@ -163,6 +190,36 @@ ISSUE_PROFILES: dict[str, dict[str, Any]] = {
         ],
         "action_ids": ["driver.scan_devices", "driver.start_windows_update_scan", "driver.install_windows_updates", "config.open_device_manager", "config.open_windows_update"],
     },
+    "microphone_device": {
+        "language": "Microphone",
+        "severity": "warning",
+        "confidence": 88,
+        "keywords": [
+            "microphone",
+            "mic",
+            "microphone not working",
+            "mic not working",
+            "microphone no working",
+            "microphone permission denied",
+            "voice input",
+            "voice recognition",
+            "speech recognition",
+            "desktop apps access your microphone",
+        ],
+        "explanation": (
+            "The microphone path is usually blocked by Windows privacy settings, a wrong default input device, or a driver state problem. "
+            "Desktop apps may also use the global desktop microphone permission instead of showing up as individual app toggles."
+        ),
+        "fix": (
+            "Open Microphone Privacy Settings first, make sure desktop apps can use the microphone, then review Sound input settings and re-scan the device if needed."
+        ),
+        "causes": [
+            "Windows microphone privacy access is off for desktop apps",
+            "The wrong recording device is selected in Sound settings",
+            "The microphone driver or device state needs a refresh",
+        ],
+        "action_ids": ["privacy.open_microphone_settings", "audio.open_sound_settings", "driver.scan_devices", "config.open_device_manager", "driver.start_windows_update_scan"],
+    },
     "camera_microphone": {
         "language": "Privacy",
         "severity": "warning",
@@ -180,6 +237,36 @@ ISSUE_PROFILES: dict[str, dict[str, Any]] = {
             "The camera or microphone driver is missing or disabled",
         ],
         "action_ids": ["privacy.enable_camera_access", "privacy.enable_microphone_access", "driver.scan_devices", "driver.start_windows_update_scan", "config.open_device_manager", "privacy.open_camera_settings", "privacy.open_microphone_settings"],
+    },
+    "ctrl_you_self_heal": {
+        "language": "CTRL+YOU",
+        "severity": "info",
+        "confidence": 90,
+        "keywords": [
+            "ctrl + you",
+            "ctrl+you",
+            "assistant app",
+            "api offline",
+            "backend unavailable",
+            "voice input denied",
+            "microphone permission was denied",
+            "ctrl you mic",
+            "your mic",
+            "your microphone",
+        ],
+        "explanation": (
+            "This is a Ctrl + You self-repair issue rather than a general Windows problem. "
+            "The fastest local recovery path is to re-check app permissions, desktop microphone access, and the selected input device."
+        ),
+        "fix": (
+            "Use the self-heal actions first: open Microphone Privacy Settings, confirm desktop microphone access, then review Sound input settings and re-check the device state."
+        ),
+        "causes": [
+            "Windows microphone privacy is blocking this desktop app",
+            "The app can hear the keyboard shortcut flow but the microphone permission is still denied",
+            "The selected Windows input device is wrong or unavailable",
+        ],
+        "action_ids": ["privacy.open_microphone_settings", "audio.open_sound_settings", "driver.scan_devices", "config.open_device_manager"],
     },
     "windows_repair": {
         "language": "Windows",
@@ -248,6 +335,18 @@ GREETING_TRIGGERS = (
     "who are you",
 )
 
+_WORD_CHARS = r"[a-z0-9+_]"
+
+
+def _keyword_matches(normalized_text: str, keyword: str) -> bool:
+    cleaned_keyword = str(keyword or "").strip().lower()
+    if not cleaned_keyword:
+        return False
+
+    pattern_text = re.escape(cleaned_keyword).replace(r"\ ", r"\s+")
+    pattern = re.compile(rf"(?<!{_WORD_CHARS}){pattern_text}(?!{_WORD_CHARS})", re.IGNORECASE)
+    return bool(pattern.search(normalized_text))
+
 
 def detect_issue_signature(text: str) -> str:
     normalized = (text or "").strip().lower()
@@ -271,7 +370,10 @@ def detect_issue_signature(text: str) -> str:
         if signature in {"assistant_overview", "general_support"}:
             continue
         keywords = profile.get("keywords", [])
-        score = sum(1 for keyword in keywords if keyword in normalized)
+        score = 0
+        for keyword in keywords:
+            if _keyword_matches(normalized, str(keyword)):
+                score += max(1, len(str(keyword).split()))
         if score > best_score:
             best_signature = signature
             best_score = score

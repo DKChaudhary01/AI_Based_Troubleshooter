@@ -1,15 +1,37 @@
 ﻿from __future__ import annotations
 
+import base64
+import difflib
+import hashlib
+import io
 import json
 import os
 import re
+import subprocess
+import tempfile
 import time
-from pathlib import Path
+import urllib.parse
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from actions import catalog_for_prompt, normalize_known_app_name, normalize_media_platform, public_action
-from assistant_store import seed_action, top_actions
+from actions import (
+    catalog_for_prompt,
+    command_preview,
+    get_install_tool_details,
+    normalize_custom_tool_name,
+    normalize_install_tool_name,
+    normalize_known_app_name,
+    normalize_media_platform,
+    normalize_media_transport,
+    public_action,
+    resolve_custom_tool_request,
+)
+from assistant_store import response_feedback_context, seed_action, top_actions
+from custom_tools import get_custom_tool
 from issue_profiles import ISSUE_PROFILES, detect_issue_signature, get_issue_profile
+from rules import analyze_error_text
+from runtime_paths import config_search_dirs
+from self_improvement import list_self_improvements, save_self_improvement
 from system_probe import build_system_info
 
 try:
@@ -21,13 +43,132 @@ except Exception:
     genai_errors = None
     genai_types = None
 
-MODEL = os.getenv("CTRL_YOU_GEMINI_MODEL", "gemini-2.5-flash")
+try:
+    from openai import OpenAI
+except Exception:
+    OpenAI = None
+
+GEMINI_MODEL = os.getenv("CTRL_YOU_GEMINI_MODEL", "gemini-2.5-flash")
+OPENAI_MODEL = os.getenv("CTRL_YOU_OPENAI_MODEL", "gpt-4o-mini")
+OPENAI_TRANSCRIBE_MODEL = os.getenv("CTRL_YOU_OPENAI_TRANSCRIBE_MODEL", "gpt-4o-mini-transcribe")
+OPENAI_TTS_MODEL = os.getenv("CTRL_YOU_OPENAI_TTS_MODEL", "gpt-4o-mini-tts")
+OPENAI_TTS_VOICE = os.getenv("CTRL_YOU_OPENAI_TTS_VOICE", "alloy")
+OPENAI_TTS_VOICE_BY_PROFILE = {
+    "neutral": OPENAI_TTS_VOICE,
+    "polished_assistant": OPENAI_TTS_VOICE,
+    "japanese_bright": "shimmer",
+    "tokyo_student": "shimmer",
+    "anime_companion": "nova",
+    "cozy_streamer": "nova",
+    "soft_english": "shimmer",
+    "british_lady": "alloy",
+    "warm_storyteller": "fable",
+    "cinematic_heroine": "sage",
+    "space_captain": "echo",
+    "crisp_operator": "ash",
+    "friendly_student": "ash",
+    "calm_mentor": "echo",
+    "radio_host": "ballad",
+    "deep_presenter": "onyx",
+    "noir_detective": "onyx",
+    "fantasy_guardian": "sage",
+    "mecha_pilot": "coral",
+}
 CONFIG_NAMES = ("config.local.json", "config.json")
 SYSTEM_SNAPSHOT_TTL_SECONDS = 8.0
 AUTO_RUN_KINDS = {"local", "cmd", "uri", "url", "powershell", "media"}
 AUTO_RUN_RISKS = {"none", "low"}
+SUPPORTED_PROVIDER_PREFERENCES = {"auto", "openai", "gemini", "local"}
+REMOTE_PROVIDER_ORDER = ("openai", "gemini")
+RUNTIME_ERROR_TTL_SECONDS = 300.0
+PROVIDER_VALIDATION_TTL_SECONDS = 300.0
 _SYSTEM_SNAPSHOT_CACHE: dict[str, Any] | None = None
 _SYSTEM_SNAPSHOT_CACHE_AT = 0.0
+_RUNTIME_ERRORS: dict[str, dict[str, Any]] = {
+    "gemini": {"message": None, "at": 0.0},
+    "openai": {"message": None, "at": 0.0},
+}
+_PROVIDER_VALIDATION: dict[str, dict[str, Any]] = {
+    "openai": {"available": None, "message": "", "at": 0.0},
+    "gemini": {"available": None, "message": "", "at": 0.0},
+}
+
+WINDOWS_OCR_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$null = [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime]
+$null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]
+$null = [Windows.Foundation.IAsyncOperation`1, Windows.Foundation, ContentType = WindowsRuntime]
+$null = [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Foundation, ContentType = WindowsRuntime]
+$null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Foundation, ContentType = WindowsRuntime]
+$null = [Windows.Storage.Streams.RandomAccessStream, Windows.Storage.Streams, ContentType = WindowsRuntime]
+$null = [Windows.Globalization.Language, Windows.Globalization, ContentType = WindowsRuntime]
+$null = [WindowsRuntimeSystemExtensions]
+$null = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages
+
+$awaiter = [WindowsRuntimeSystemExtensions].GetMember('GetAwaiter', 'Method', 'Public,Static') |
+  Where-Object { $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' } |
+  Select-Object -First 1
+
+function Invoke-Async([object]$AsyncTask, [Type]$As) {
+  return $awaiter.MakeGenericMethod($As).Invoke($null, @($AsyncTask)).GetResult()
+}
+
+$path = $env:CTRL_YOU_OCR_IMAGE_PATH
+if ([string]::IsNullOrWhiteSpace($path) -or -not (Test-Path -LiteralPath $path)) {
+  throw 'Image file not found for OCR.'
+}
+
+$fileOp = [Windows.Storage.StorageFile]::GetFileFromPathAsync($path)
+$storageFile = Invoke-Async $fileOp -As ([Windows.Storage.StorageFile])
+$contentOp = $storageFile.OpenAsync([Windows.Storage.FileAccessMode]::Read)
+$fileStream = Invoke-Async $contentOp -As ([Windows.Storage.Streams.IRandomAccessStream])
+$decoderOp = [Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($fileStream)
+$bitmapDecoder = Invoke-Async $decoderOp -As ([Windows.Graphics.Imaging.BitmapDecoder])
+$bitmapOp = $bitmapDecoder.GetSoftwareBitmapAsync()
+$softwareBitmap = Invoke-Async $bitmapOp -As ([Windows.Graphics.Imaging.SoftwareBitmap])
+
+$ocrEngine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+if ($null -eq $ocrEngine) {
+  $ocrEngine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage((New-Object Windows.Globalization.Language 'en-US'))
+}
+if ($null -eq $ocrEngine) {
+  throw 'Windows OCR is not available on this system.'
+}
+
+$ocrOp = $ocrEngine.RecognizeAsync($softwareBitmap)
+$ocrResult = Invoke-Async $ocrOp -As ([Windows.Media.Ocr.OcrResult])
+$text = ($ocrResult.Lines | ForEach-Object { $_.Text }) -join [Environment]::NewLine
+$text.Trim()
+"""
+
+ASSISTANT_RESPONSE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "response": {"type": "string"},
+        "issue_signature": {"type": "string"},
+        "actions": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "id": {"type": "string"},
+                    "params": {"type": "object"},
+                },
+                "required": ["id", "params"],
+            },
+        },
+        "manual_steps": {
+            "type": "array",
+            "items": {"type": "string"},
+        },
+    },
+    "required": ["response", "issue_signature", "actions", "manual_steps"],
+}
 
 VOLUME_PATTERN = re.compile(
     r"^\s*(?:(?:can|could|would)\s+you\s+)?(?:please\s+)?(?:set|change|make|keep|turn|adjust)?\s*"
@@ -40,67 +181,667 @@ BRIGHTNESS_PATTERN = re.compile(
     re.IGNORECASE,
 )
 OPEN_REQUEST_PATTERN = re.compile(
-    r"^\s*(?:(?:can|could|would)\s+you\s+)?(?:please\s+)?(?:open|launch|start)\s+(?P<target>.+?)\s*$",
+    r"^\s*(?:(?:can|could|would)\s+you\s+)?(?:please\s+)?(?:open|oepn|opne|launch|start)\s+(?P<target>.+?)\s*$",
     re.IGNORECASE,
 )
+TOGGLE_REQUEST_PATTERNS = (
+    re.compile(
+        r"^\s*(?:(?:can|could|would)\s+you\s+)?(?:please\s+)?(?:turn|switch|set)\s+(?P<state>on|off)\s+(?:the\s+)?(?P<target>.+?)\s*$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^\s*(?:(?:can|could|would)\s+you\s+)?(?:please\s+)?(?:turn|switch|set)\s+(?:the\s+)?(?P<target>.+?)\s+(?P<state>on|off)\s*$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^\s*(?:(?:can|could|would)\s+you\s+)?(?:please\s+)?(?P<verb>enable|disable)\s+(?:the\s+)?(?P<target>.+?)\s*$",
+        re.IGNORECASE,
+    ),
+)
+TOGGLE_TARGET_ALIASES = {
+    "bluetooth": "wireless.set_bluetooth",
+    "bluethooth": "wireless.set_bluetooth",
+    "bluetooth radio": "wireless.set_bluetooth",
+    "blue tooth": "wireless.set_bluetooth",
+    "bt": "wireless.set_bluetooth",
+    "wifi": "network.set_wifi",
+    "wi-fi": "network.set_wifi",
+    "wi fi": "network.set_wifi",
+    "wireless": "network.set_wifi",
+    "wireless adapter": "network.set_wifi",
+    "wireless network": "network.set_wifi",
+}
+TOGGLE_TARGET_LABELS = {
+    "wireless.set_bluetooth": "Bluetooth",
+    "network.set_wifi": "Wi-Fi",
+}
 CAMERA_PATTERN = re.compile(r"\b(?:camera|webcam)\b", re.IGNORECASE)
 MICROPHONE_PATTERN = re.compile(r"\b(?:microphone|mic)\b", re.IGNORECASE)
 DRIVER_PATTERN = re.compile(r"\bdriver(?:s)?\b", re.IGNORECASE)
 ACCESS_PATTERN = re.compile(r"\b(?:privacy|permission|permissions|access|allow|enable|turn on|unblock)\b", re.IGNORECASE)
 GREETING_PATTERN = re.compile(r"^(?:hi|hello|hey|hii+|heyy+|yo|hola|sup|good morning|good evening|good afternoon)\b[!. ]*$", re.IGNORECASE)
+FAILURE_PATTERN = re.compile(
+    r"\b(?:not\s+working|no\s+working|isn'?t\s+working|stopped\s+working|cannot|can't|cant|won't|unable|blocked|broken|failed|failing|permission denied|denied|not detected|not hearing|can't hear|cannot hear)\b",
+    re.IGNORECASE,
+)
+SELF_APP_PATTERN = re.compile(r"\b(?:ctrl\s*\+?\s*you|your app|this app|assistant app)\b", re.IGNORECASE)
 MEDIA_PLAY_PATTERN = re.compile(
-    r"\b(?:play|watch|listen to|open)\s+(?P<query>.+?)\s+(?:on|in|using)\s+(?P<platform>[a-z0-9+ ._-]+)\s*$",
+    r"\b(?:play|paly|plya|watch|listen to|listen|open)\s+(?P<query>.+?)\s+(?:on|in|using)\s+(?P<platform>[a-z0-9+ ._-]+)\s*$",
+    re.IGNORECASE,
+)
+STORAGE_PRESSURE_PATTERN = re.compile(
+    r"\b(?:out of space|running out of space|low disk space|disk full|storage full|storage almost full|not enough space|c drive full|c drive is full|local disk c|system drive full)\b",
+    re.IGNORECASE,
+)
+FOLLOW_UP_CONTEXT_PATTERN = re.compile(
+    r"^\s*(?:and|also|again|same|same issue|same problem|that|this|it|what about|how about|previous|earlier|the same)\b",
+    re.IGNORECASE,
+)
+EXACT_COMMAND_PATTERN = re.compile(
+    r"\b(?:exact|manual|just|show|give|share|copy)\s+(?:the\s+)?(?:powershell|cmd|command prompt|winget|choco|chocolatey|script|command)\b|\b(?:powershell|cmd|winget|choco|chocolatey)\s+command\b",
+    re.IGNORECASE,
+)
+ACKNOWLEDGEMENT_PATTERN = re.compile(
+    r"^\s*(?:(?:ok(?:ay)?|sure|fine|got it|understood|sounds good|alright|all right)(?:\s+(?:then|please|the))?(?:\s+keep this as a normal chat thread)?|(?:the\s+)?keep this as a normal chat thread|let'?s keep this as a normal chat thread)\s*[.!]*\s*$",
+    re.IGNORECASE,
+)
+EMBEDDED_COMMAND_TASK_PATTERN = re.compile(
+    r"(?:give|show|share|copy|tell)\s+(?:me\s+)?(?:the\s+)?(?:exact\s+|manual\s+)?(?:powershell|cmd|command prompt|winget|choco|chocolatey|script|command)\s+(?:for|to)\s+(?P<task>.+)$|"
+    r"what(?:'s| is)\s+(?:the\s+)?(?:exact\s+|manual\s+)?(?:powershell|cmd|command prompt|winget|choco|chocolatey|script|command)\s+(?:for|to)\s+(?P<task_alt>.+)$",
+    re.IGNORECASE,
+)
+DEFINITION_LEAD_PATTERN = re.compile(
+    r"^\s*(?:what\s+(?:is|are)\s+|define\s+|explain\s+|meaning of\s+)(?P<topic>.+?)\s*[?.!]*\s*$",
+    re.IGNORECASE,
+)
+QUESTION_PATTERN = re.compile(
+    r"^\s*(?:what|why|how|when|where|who|can|could|would|should|is|are|do|does|did|explain|define)\b|\?\s*$",
+    re.IGNORECASE,
+)
+ASSISTANT_ARCHITECTURE_PATTERN = re.compile(
+    r"\b(?:alexa|google assistant|google echo|echo|siri|desktop assistant|routine|routines|automation|automate|browser automation|selenium)\b",
+    re.IGNORECASE,
+)
+OFFICIAL_DOWNLOAD_PATTERN = re.compile(
+    r"\b(?:dll|driver|drivers|runtime|download|manual link|manual download|official site|official source|nvidia|intel|amd|directx|visual c\+\+)\b",
+    re.IGNORECASE,
+)
+SPECIFIC_ISSUE_PATTERN = re.compile(
+    r"\b(?:error|missing|was not found|not found|failed|cannot proceed|can't start|cannot start|not working|driver issue|driver missing|no internet|permission denied|blocked)\b",
+    re.IGNORECASE,
+)
+CHAT_MODE_COMPLAINT_PATTERN = re.compile(
+    r"\b(?:handle chat|normal chat|just chat|just answer|why still saying|why are you still saying|don't say|dont say)\b",
+    re.IGNORECASE,
+)
+ENVIRONMENT_VARIABLE_PATTERN = re.compile(
+    r"\b(?:(?:environment|enviroment|enviromnet)\s+(?:variable|variables|vairable|vairables)|env\s+(?:var|vars|variable|variables))\b",
+    re.IGNORECASE,
+)
+SMALL_TALK_PATTERN = re.compile(
+    r"^\s*(?:nice|cool|great|awesome|perfect|good|good one|thanks|thank you|thx|ok thanks|okay thanks|got it thanks)\s*[.!]*\s*$",
+    re.IGNORECASE,
+)
+PRICE_QUERY_PATTERNS = (
+    re.compile(r"^\s*(?P<query>.+?)\s+price(?:\s+(?:in\s+)?(?:rupees|rupee|rs|inr))?\s*[?.!]*$", re.IGNORECASE),
+    re.compile(r"^\s*price\s+(?:of\s+)?(?P<query>.+?)\s*[?.!]*$", re.IGNORECASE),
+    re.compile(r"^\s*how much is\s+(?P<query>.+?)\s*[?.!]*$", re.IGNORECASE),
+    re.compile(r"^\s*how much does\s+(?P<query>.+?)\s+cost\s*[?.!]*$", re.IGNORECASE),
+)
+TIMER_REQUEST_PATTERNS = (
+    re.compile(
+        r"^\s*(?:(?:can|could|would)\s+you\s+)?(?:please\s+)?(?:set|start|create|make|run)\s+(?:a\s+)?timer\s+(?:for\s+)?(?P<amount>\d+)\s*(?P<unit>seconds?|secs?|minutes?|mins?|hours?|hrs?)\s*(?:called|named)?\s*(?P<label>.*)$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^\s*(?P<amount>\d+)\s*(?P<unit>seconds?|secs?|minutes?|mins?|hours?|hrs?)\s+timer\s*(?:called|named)?\s*(?P<label>.*)$",
+        re.IGNORECASE,
+    ),
+)
+ALARM_REQUEST_PATTERNS = (
+    re.compile(
+        r"^\s*(?:(?:can|could|would)\s+you\s+)?(?:please\s+)?(?:set|create|add|make)\s+(?:an?\s+)?alarm\s+(?:for\s+)?(?P<time>\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\s*(?P<day>today|tomorrow)?\s*(?:called|named)?\s*(?P<label>.*)$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^\s*(?:wake\s+me\s+up\s+at)\s+(?P<time>\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\s*(?P<day>today|tomorrow)?\s*(?:called|named)?\s*(?P<label>.*)$",
+        re.IGNORECASE,
+    ),
+)
+RELATIVE_ALARM_REQUEST_PATTERNS = (
+    re.compile(
+        r"^\s*(?:(?:can|could|would)\s+you\s+)?(?:please\s+)?(?:set|create|add|make)\s+(?:an?\s+)?(?:alarm|alram)\s+(?:for|in|after|of)?\s*(?P<amount>\d+)\s*(?P<unit>seconds?|secs?|minutes?|mins?|hours?|hrs?)\s*(?:from\s+now|later|afterwards|after)?\s*(?:called|named)?\s*(?P<label>.*)$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^\s*(?:wake\s+me\s+up\s+(?:in|after))\s+(?P<amount>\d+)\s*(?P<unit>seconds?|secs?|minutes?|mins?|hours?|hrs?)\s*(?:called|named)?\s*(?P<label>.*)$",
+        re.IGNORECASE,
+    ),
+)
+ROUTINE_REQUEST_PATTERNS = (
+    re.compile(
+        r"^\s*(?:(?:can|could|would)\s+you\s+)?(?:please\s+)?(?:create|add|make|set)\s+(?:a\s+)?routine\s+(?:to\s+)?(?P<task>.+?)\s+(?P<schedule>every day|daily|every weekday|weekdays|every monday|every tuesday|every wednesday|every thursday|every friday|every saturday|every sunday)\s+at\s+(?P<time>\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\s*(?:called|named)?\s*(?P<label>.*)$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^\s*(?:(?:can|could|would)\s+you\s+)?(?:please\s+)?(?:create|add|make|set)\s+(?:a\s+)?routine\s+(?P<schedule>every day|daily|every weekday|weekdays|every monday|every tuesday|every wednesday|every thursday|every friday|every saturday|every sunday)\s+at\s+(?P<time>\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\s+(?:to\s+)?(?P<task>.+?)\s*(?:called|named)?\s*(?P<label>.*)$",
+        re.IGNORECASE,
+    ),
+)
+LIST_SCHEDULE_PATTERN = re.compile(
+    r"\b(?:show|list|what(?:'s| is)|see)\s+(?:my\s+)?(?P<kind>timers|timer|alarms|alarm|routines|routine)(?:\s+(?:please|now))?\b",
+    re.IGNORECASE,
+)
+CANCEL_SCHEDULE_PATTERN = re.compile(
+    r"^\s*(?:cancel|delete|remove|stop)\s+(?:my\s+)?(?P<kind>timer|alarm|routine)?\s*(?P<query>.*)$",
+    re.IGNORECASE,
+)
+CURRENT_TIME_PATTERN = re.compile(
+    r"^\s*(?:what(?:'s| is)\s+(?:the\s+)?time|what\s+time\s+is\s+it|current\s+time|tell\s+me\s+(?:the\s+)?time)\s*[?.!]*$",
+    re.IGNORECASE,
+)
+SELF_IMPROVEMENT_LIST_PATTERN = re.compile(
+    r"^\s*(?:list|show|view|open|what(?:'s| is)\s+in)\s+(?:the\s+)?(?:self[- ]?improvements?|improvement ideas|upgrade ideas|improvement backlog|self[- ]?improvement backlog|internal backlog)\s*[?.!]*$",
+    re.IGNORECASE,
+)
+SELF_IMPROVEMENT_REMOVE_PATTERN = re.compile(
+    r"^\s*(?:remove|delete|drop|dismiss)\s+(?:the\s+)?(?:self[- ]?improvement|improvement idea|backlog item)\s+(?P<query>.+?)\s*[?.!]*$",
+    re.IGNORECASE,
+)
+SELF_IMPROVEMENT_STATUS_PATTERNS = (
+    re.compile(
+        r"^\s*(?:mark|set|move)\s+(?:the\s+)?(?:self[- ]?improvement|improvement idea|backlog item)\s+(?P<query>.+?)\s+(?:as\s+)?(?P<status>planned|active|done|dismissed)\s*[?.!]*$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^\s*(?P<status>planned|active|done|dismissed)\s+(?:the\s+)?(?:self[- ]?improvement|improvement idea|backlog item)\s+(?P<query>.+?)\s*[?.!]*$",
+        re.IGNORECASE,
+    ),
+)
+SELF_IMPROVEMENT_CREATE_PATTERNS = (
+    re.compile(
+        r"^\s*(?:add|create|save|track|remember|learn from)\s+(?:a\s+|this\s+)?(?:self[- ]?improvement|improvement idea|upgrade idea|backlog item)\s+(?:to\s+)?(?P<instruction>.+?)\s*[?.!]*$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^\s*(?:improve|upgrade|update|evolve)\s+(?:yourself|the assistant|this app|ctrl\s*\+?\s*you)\s+(?:to\s+|by\s+)?(?P<instruction>.+?)\s*[?.!]*$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^\s*(?:release|ship)\s+(?:your\s+own\s+)?update\s+(?:to\s+|for\s+)?(?P<instruction>.+?)\s*[?.!]*$",
+        re.IGNORECASE,
+    ),
+)
+SELF_IMPROVEMENT_OVERVIEW_PATTERN = re.compile(
+    r"\b(?:what could you do better|what can you improve|how can you improve|how should you improve|self[- ]?improve|self[- ]?improvement|improve over time|learn from feedback|change your code on your own|update your code on your own|release your own update)\b",
+    re.IGNORECASE,
+)
+BUILDER_ADD_TOOL_PATTERN = re.compile(
+    r"^\s*(?:(?:can|could|would)\s+you\s+)?(?:please\s+)?(?:add|create|make|build|teach)\s+(?:a\s+)?(?:new\s+)?(?:tool|command|capability|functionality)\s+(?:for|to)\s+(?P<instruction>.+?)\s*$",
+    re.IGNORECASE,
+)
+BUILDER_UPDATE_TOOL_PATTERN = re.compile(
+    r"^\s*(?:(?:can|could|would)\s+you\s+)?(?:please\s+)?(?:update|edit|change|modify)\s+(?:the\s+)?(?:tool|command|capability)\s+(?P<query>.+?)\s+(?:to|so that)\s+(?P<instruction>.+?)\s*$",
+    re.IGNORECASE,
+)
+BUILDER_REMOVE_TOOL_PATTERN = re.compile(
+    r"^\s*(?:(?:can|could|would)\s+you\s+)?(?:please\s+)?(?:remove|delete|forget)\s+(?:the\s+)?(?:tool|command|capability)\s+(?P<query>.+?)\s*$",
+    re.IGNORECASE,
+)
+BUILDER_LIST_TOOLS_PATTERN = re.compile(
+    r"^\s*(?:show|list|what(?:'s| is)|see)\s+(?:my\s+)?(?:custom\s+)?(?:tools|tool|commands|capabilities)\s*[?.!]*$",
     re.IGNORECASE,
 )
 
+LOCAL_CHAT_TOPICS: dict[str, dict[str, Any]] = {
+    "assistant_identity": {
+        "aliases": ("who are you", "what can you do", "what do you do"),
+        "response": (
+            "I am Ctrl + You, a Windows desktop assistant. We can chat normally, and when you ask for a desktop task, a fix, or a command, I can switch into the safest local action flow."
+        ),
+        "manual_steps": [
+            "You can ask normal questions, ask about earlier messages, or tell me to open, change, or troubleshoot something on this PC.",
+            "If you want the exact PowerShell, cmd, winget, or choco command for a task, ask for the exact command and I will surface it when I can.",
+        ],
+    },
+    "user_identity": {
+        "aliases": ("who am i", "who i am"),
+        "response": (
+            "I do not know who you are unless you tell me in this chat. I only have the current conversation and local PC context, not your personal identity."
+        ),
+        "manual_steps": [
+            "If you want, tell me what name to use for you in this thread and I will follow it here.",
+        ],
+    },
+    "stop_words": {
+        "aliases": ("stop word", "stop words"),
+        "response": (
+            "Stop words are very common words such as 'the', 'is', 'and', or 'to' that many search and NLP pipelines "
+            "ignore because they usually add little distinguishing meaning on their own."
+        ),
+        "manual_steps": [
+            "They are often removed in keyword search, indexing, and simple text classification to reduce noise.",
+            "Modern language models do not always drop them, because common words can still matter for grammar, tone, and meaning.",
+        ],
+    },
+    "tokenization": {
+        "aliases": ("tokenization", "tokenisation", "tokens", "token"),
+        "response": (
+            "Tokenization is the step where text gets split into smaller units, usually words, subwords, or punctuation pieces, "
+            "so a search engine or language model can process it."
+        ),
+        "manual_steps": [
+            "Simple pipelines split on spaces and punctuation, while modern AI models often use subword tokens.",
+            "The exact tokenization method affects search quality, context length, and model cost.",
+        ],
+    },
+    "stemming": {
+        "aliases": ("stemming", "stemmer", "stem"),
+        "response": (
+            "Stemming trims words down to a rough root form, so 'playing', 'played', and 'plays' can all map closer to 'play'."
+        ),
+        "manual_steps": [
+            "It is fast, but the resulting root can be a crude fragment rather than a clean dictionary word.",
+            "Lemmatization is usually more accurate when you need grammatically correct base forms.",
+        ],
+    },
+    "lemmatization": {
+        "aliases": ("lemmatization", "lemmatisation", "lemma"),
+        "response": (
+            "Lemmatization converts words to their proper base form using language rules, so 'better' can map to 'good' and 'running' can map to 'run'."
+        ),
+        "manual_steps": [
+            "It is usually cleaner than stemming, but it needs more language knowledge and can be slower.",
+            "Use it when word meaning matters more than raw speed.",
+        ],
+    },
+    "nlp": {
+        "aliases": ("nlp", "natural language processing"),
+        "response": (
+            "NLP stands for Natural Language Processing. It is the set of techniques used to understand, search, classify, summarize, or generate human language."
+        ),
+        "manual_steps": [
+            "Classic NLP includes tokenization, stop-word removal, stemming, lemmatization, and entity extraction.",
+            "Modern NLP often combines those ideas with transformer models for richer reasoning and generation.",
+        ],
+    },
+}
 
-def _load_local_key() -> tuple[str, str]:
-    base = Path(__file__).resolve().parent
-    for name in CONFIG_NAMES:
-        path = base / name
-        if not path.exists():
-            continue
-        try:
-            data = json.loads(path.read_text(encoding="utf-8-sig"))
-        except Exception:
-            continue
-        key = str(data.get("GEMINI_API_KEY", "")).strip()
-        if key:
-            return key, path.name
+
+def _load_local_config_value(key_name: str) -> tuple[str, str]:
+    for base in config_search_dirs():
+        for name in CONFIG_NAMES:
+            path = base / name
+            if not path.exists():
+                continue
+            try:
+                data = json.loads(path.read_text(encoding="utf-8-sig"))
+            except Exception:
+                continue
+            key = str(data.get(key_name, "")).strip()
+            if key:
+                return key, str(path)
     return "", ""
 
 
-def _get_client() -> tuple[Any | None, str, str]:
-    if genai is None:
-        return None, "local", "google-genai is not installed. Assistant will use local fallback mode."
+def _resolve_api_key(key_name: str) -> tuple[str, str]:
+    config_key, config_source = _load_local_config_value(key_name)
+    if config_key:
+        return config_key, config_source
 
-    key = os.getenv("GEMINI_API_KEY", "").strip()
-    source = "environment"
-    if not key:
-        key, source = _load_local_key()
-    if not key:
-        return None, "local", "GEMINI_API_KEY is not configured. Assistant will use local fallback mode."
+    env_key = os.getenv(key_name, "").strip()
+    if env_key:
+        return env_key, "environment"
 
-    try:
-        return genai.Client(api_key=key), "gemini", f"Gemini ready via {source}."
-    except Exception as exc:
-        return None, "local", f"Gemini initialization failed: {exc}"
+    return "", ""
 
 
-def assistant_status() -> dict[str, Any]:
-    _client, provider, message = _get_client()
+def _remember_runtime_error(provider: str, message: str) -> None:
+    bucket = _RUNTIME_ERRORS.setdefault(provider, {"message": None, "at": 0.0})
+    bucket["message"] = message.strip() or f"{provider.title()} is temporarily unavailable."
+    bucket["at"] = time.monotonic()
+
+
+def _recent_runtime_error(provider: str) -> str | None:
+    bucket = _RUNTIME_ERRORS.get(provider)
+    if not bucket:
+        return None
+    message = str(bucket.get("message") or "").strip()
+    if not message:
+        return None
+    if time.monotonic() - float(bucket.get("at") or 0.0) > RUNTIME_ERROR_TTL_SECONDS:
+        return None
+    return message
+
+
+def _clear_runtime_error(provider: str) -> None:
+    bucket = _RUNTIME_ERRORS.setdefault(provider, {"message": None, "at": 0.0})
+    bucket["message"] = None
+    bucket["at"] = 0.0
+
+
+def _remember_provider_validation(provider: str, available: bool, message: str) -> None:
+    bucket = _PROVIDER_VALIDATION.setdefault(provider, {"available": None, "message": "", "at": 0.0})
+    bucket["available"] = available
+    bucket["message"] = message.strip()
+    bucket["at"] = time.monotonic()
+
+
+def _recent_provider_validation(provider: str) -> tuple[bool, str] | None:
+    bucket = _PROVIDER_VALIDATION.get(provider)
+    if not bucket:
+        return None
+    available = bucket.get("available")
+    message = str(bucket.get("message") or "").strip()
+    if available is None or not message:
+        return None
+    if time.monotonic() - float(bucket.get("at") or 0.0) > PROVIDER_VALIDATION_TTL_SECONDS:
+        return None
+    return bool(available), message
+
+
+def _friendly_provider_error(provider: str, exc: Exception | str) -> str:
+    raw = str(exc or "").strip()
+    lowered = raw.lower()
+
+    if provider == "openai":
+        if "invalid_api_key" in lowered or "incorrect api key" in lowered:
+            return "OpenAI request failed: invalid API key."
+        if "insufficient_quota" in lowered or "quota" in lowered:
+            return "OpenAI request failed: API quota or billing is unavailable."
+        if "rate limit" in lowered or "429" in lowered:
+            return "OpenAI request failed: rate limit reached."
+    if provider == "gemini":
+        if "api key expired" in lowered:
+            return "Gemini request failed: API key expired."
+        if "invalid api key" in lowered or "permission denied" in lowered:
+            return "Gemini request failed: invalid API key."
+        if "quota" in lowered or "429" in lowered:
+            return "Gemini request failed: rate limit reached."
+
+    return raw or f"{provider.title()} is temporarily unavailable."
+
+
+def _normalize_provider_preference(value: str | None) -> str:
+    candidate = str(value or "auto").strip().lower()
+    if candidate in SUPPORTED_PROVIDER_PREFERENCES:
+        return candidate
+    return "auto"
+
+
+def _local_status(message: str = "Local assistant ready.") -> dict[str, Any]:
     return {
-        "available": provider == "gemini",
-        "provider": provider,
+        "available": True,
+        "provider": "local",
         "message": message,
-        "model": MODEL if provider == "gemini" else "local-fallback",
+        "model": "local-fallback",
     }
 
 
-def extract_error_text_from_image(image_bytes: bytes, mime_type: str, context: str = "") -> str:
-    client, provider, message = _get_client()
-    if provider != "gemini" or client is None or genai_types is None:
-        raise RuntimeError(message or "Gemini image analysis is not available.")
+def _get_gemini_client() -> tuple[Any | None, str]:
+    if genai is None:
+        return None, "google-genai is not installed."
+
+    key, source = _resolve_api_key("GEMINI_API_KEY")
+    if not key:
+        return None, "GEMINI_API_KEY is not configured."
+
+    try:
+        return genai.Client(api_key=key), f"Gemini configured via {source}."
+    except Exception as exc:
+        return None, f"Gemini initialization failed: {exc}"
+
+
+def _get_openai_client() -> tuple[Any | None, str]:
+    if OpenAI is None:
+        return None, "openai is not installed."
+
+    key, source = _resolve_api_key("OPENAI_API_KEY")
+    if not key:
+        return None, "OPENAI_API_KEY is not configured."
+
+    try:
+        return OpenAI(api_key=key), f"OpenAI configured via {source}."
+    except Exception as exc:
+        return None, f"OpenAI initialization failed: {exc}"
+
+
+def _provider_status(provider: str) -> dict[str, Any]:
+    if provider == "local":
+        return _local_status()
+
+    runtime_error = _recent_runtime_error(provider)
+    if runtime_error:
+        return {
+            "available": False,
+            "provider": provider,
+            "message": runtime_error,
+            "model": OPENAI_MODEL if provider == "openai" else GEMINI_MODEL,
+        }
+
+    if provider == "openai":
+        client, message = _get_openai_client()
+        cached_validation = _recent_provider_validation("openai")
+        if cached_validation is not None:
+            available, cached_message = cached_validation
+            return {
+                "available": available,
+                "provider": "openai",
+                "message": cached_message,
+                "model": OPENAI_MODEL,
+            }
+        if client is None:
+            return {
+                "available": False,
+                "provider": "openai",
+                "message": message,
+                "model": OPENAI_MODEL,
+            }
+        try:
+            client.models.retrieve(OPENAI_MODEL)
+        except Exception as exc:
+            validation_error = _friendly_provider_error("openai", exc)
+            _remember_runtime_error("openai", validation_error)
+            _remember_provider_validation("openai", False, validation_error)
+            return {
+                "available": False,
+                "provider": "openai",
+                "message": validation_error,
+                "model": OPENAI_MODEL,
+            }
+
+        _clear_runtime_error("openai")
+        validated_message = message.replace("configured", "validated")
+        _remember_provider_validation("openai", True, validated_message)
+        return {
+            "available": True,
+            "provider": "openai",
+            "message": validated_message,
+            "model": OPENAI_MODEL,
+        }
+
+    cached_validation = _recent_provider_validation("gemini")
+    if cached_validation is not None:
+        available, cached_message = cached_validation
+        return {
+            "available": available,
+            "provider": provider,
+            "message": cached_message,
+            "model": GEMINI_MODEL,
+        }
+
+    client, message = _get_gemini_client()
+    if client is None:
+        return {
+            "available": False,
+            "provider": provider,
+            "message": message,
+            "model": GEMINI_MODEL,
+        }
+    try:
+        client.models.get(model=GEMINI_MODEL)
+    except Exception as exc:
+        validation_error = _friendly_provider_error("gemini", exc)
+        _remember_runtime_error("gemini", validation_error)
+        _remember_provider_validation("gemini", False, validation_error)
+        return {
+            "available": False,
+            "provider": provider,
+            "message": validation_error,
+            "model": GEMINI_MODEL,
+        }
+
+    _clear_runtime_error("gemini")
+    validated_message = message.replace("configured", "validated")
+    _remember_provider_validation("gemini", True, validated_message)
+    return {
+        "available": True,
+        "provider": provider,
+        "message": validated_message,
+        "model": GEMINI_MODEL,
+    }
+
+
+def _resolve_provider(preference: str | None) -> tuple[str, dict[str, Any], dict[str, dict[str, Any]]]:
+    normalized = _normalize_provider_preference(preference)
+    statuses = {
+        "openai": _provider_status("openai"),
+        "gemini": _provider_status("gemini"),
+        "local": _provider_status("local"),
+    }
+
+    if normalized in {"openai", "gemini", "local"}:
+        selected = normalized
+    else:
+        selected = "local"
+        for candidate in REMOTE_PROVIDER_ORDER:
+            if statuses[candidate]["available"]:
+                selected = candidate
+                break
+
+    selected_status = statuses[selected]
+    if not selected_status["available"]:
+        selected = "local"
+        selected_status = statuses["local"]
+
+    return selected, selected_status, statuses
+
+
+def assistant_status(provider_preference: str = "auto") -> dict[str, Any]:
+    normalized = _normalize_provider_preference(provider_preference)
+    _selected, selected_status, statuses = _resolve_provider(provider_preference)
+    if normalized in {"openai", "gemini"}:
+        explicit_status = statuses[normalized]
+        return {
+            "available": explicit_status["available"],
+            "provider": normalized,
+            "message": explicit_status["message"],
+            "model": explicit_status["model"],
+            "preferred_provider": normalized,
+            "providers": statuses,
+        }
+
+    if normalized == "local":
+        local_status = statuses["local"]
+        return {
+            "available": local_status["available"],
+            "provider": "local",
+            "message": local_status["message"],
+            "model": local_status["model"],
+            "preferred_provider": normalized,
+            "providers": statuses,
+        }
+
+    return {
+        "available": selected_status["available"],
+        "provider": _selected,
+        "message": selected_status["message"],
+        "model": selected_status["model"],
+        "preferred_provider": normalized,
+        "providers": statuses,
+    }
+
+
+def _encode_powershell_script(script: str) -> str:
+    return base64.b64encode(script.encode("utf-16le")).decode("ascii")
+
+
+def _extract_text_with_windows_ocr(image_bytes: bytes, mime_type: str) -> str:
+    if os.name != "nt":
+        raise RuntimeError("Windows OCR fallback is only available on Windows.")
+
+    suffix = {
+        "image/png": ".png",
+        "image/jpeg": ".jpg",
+        "image/jpg": ".jpg",
+        "image/webp": ".webp",
+        "image/bmp": ".bmp",
+    }.get(str(mime_type or "").lower(), ".png")
+
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as handle:
+            handle.write(image_bytes)
+            temp_path = handle.name
+
+        env = os.environ.copy()
+        env["CTRL_YOU_OCR_IMAGE_PATH"] = temp_path
+        process = subprocess.run(
+            [
+                "powershell.exe",
+                "-NoLogo",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-EncodedCommand",
+                _encode_powershell_script(WINDOWS_OCR_SCRIPT),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            timeout=30,
+            env=env,
+            check=False,
+        )
+
+        stdout = (process.stdout or "").strip()
+        stderr = (process.stderr or "").strip()
+        if process.returncode != 0:
+            detail = stderr or stdout or "Windows OCR could not read this screenshot."
+            raise RuntimeError(detail)
+        if not stdout:
+            raise RuntimeError("Windows OCR did not find readable text in the screenshot.")
+        return stdout
+    finally:
+        if temp_path:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+
+
+def _extract_image_text_with_local_fallback(image_bytes: bytes, mime_type: str, reason: str) -> str:
+    try:
+        return _extract_text_with_windows_ocr(image_bytes, mime_type)
+    except RuntimeError as exc:
+        message = reason.strip() or "Image analysis is not available."
+        raise RuntimeError(f"{message} Windows OCR fallback also failed: {exc}") from exc
+
+
+def extract_error_text_from_image(
+    image_bytes: bytes,
+    mime_type: str,
+    context: str = "",
+    provider_preference: str = "auto",
+) -> str:
+    provider, _status, _statuses = _resolve_provider(provider_preference)
+    if provider == "local":
+        return _extract_image_text_with_local_fallback(
+            image_bytes,
+            mime_type,
+            "No remote image-reading provider is currently available.",
+        )
 
     prompt = (
         "You are reading a Windows troubleshooting screenshot.\n"
@@ -111,9 +852,50 @@ def extract_error_text_from_image(image_bytes: bytes, mime_type: str, context: s
     if context.strip():
         prompt += f"User context: {context.strip()}\n"
 
+    if provider == "openai":
+        client, message = _get_openai_client()
+        if client is None:
+            raise RuntimeError(message or "OpenAI image analysis is not available.")
+
+        encoded_image = base64.b64encode(image_bytes).decode("ascii")
+        try:
+            response = client.responses.create(
+                model=OPENAI_MODEL,
+                input=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "input_text", "text": prompt},
+                            {"type": "input_image", "image_url": f"data:{mime_type};base64,{encoded_image}"},
+                        ],
+                    }
+                ],
+            )
+        except Exception as exc:
+            _remember_runtime_error("openai", f"OpenAI request failed: {exc}")
+            return _extract_image_text_with_local_fallback(
+                image_bytes,
+                mime_type,
+                f"OpenAI could not read this screenshot: {exc}",
+            )
+
+        extracted = (getattr(response, "output_text", "") or "").strip()
+        if not extracted:
+            return _extract_image_text_with_local_fallback(
+                image_bytes,
+                mime_type,
+                "OpenAI did not extract readable text from the screenshot.",
+            )
+        _clear_runtime_error("openai")
+        return extracted
+
+    client, message = _get_gemini_client()
+    if client is None or genai_types is None:
+        raise RuntimeError(message or "Gemini image analysis is not available.")
+
     try:
         response = client.models.generate_content(
-            model=MODEL,
+            model=GEMINI_MODEL,
             contents=[
                 prompt,
                 genai_types.Part.from_bytes(data=image_bytes, mime_type=mime_type),
@@ -121,12 +903,27 @@ def extract_error_text_from_image(image_bytes: bytes, mime_type: str, context: s
         )
     except Exception as exc:
         if genai_errors is not None and isinstance(exc, genai_errors.ClientError):
-            raise RuntimeError(f"Gemini could not read this screenshot: {exc}") from exc
-        raise RuntimeError(f"Screenshot analysis failed: {exc}") from exc
+            _remember_runtime_error("gemini", f"Gemini request failed: {exc}")
+            return _extract_image_text_with_local_fallback(
+                image_bytes,
+                mime_type,
+                f"Gemini could not read this screenshot: {exc}",
+            )
+        _remember_runtime_error("gemini", f"Gemini screenshot analysis failed: {exc}")
+        return _extract_image_text_with_local_fallback(
+            image_bytes,
+            mime_type,
+            f"Screenshot analysis failed: {exc}",
+        )
 
     extracted = (response.text or "").strip()
     if not extracted:
-        raise RuntimeError("No readable issue text was extracted from the image.")
+        return _extract_image_text_with_local_fallback(
+            image_bytes,
+            mime_type,
+            "Gemini did not extract readable text from the screenshot.",
+        )
+    _clear_runtime_error("gemini")
     return extracted
 
 
@@ -155,14 +952,18 @@ def _rank_actions(issue_signature: str, action_specs: list[Any]) -> list[dict[st
     remembered = _score_map(issue_signature)
     actions: list[dict[str, Any]] = []
     seen: set[str] = set()
+    sort_index = 0
 
     for spec in action_specs:
-        if isinstance(spec, str):
-            action = public_action(spec)
-        elif isinstance(spec, dict):
-            action_id = str(spec.get("id", "")).strip()
-            action = public_action(action_id, spec.get("params", {})) if action_id else None
-        else:
+        try:
+            if isinstance(spec, str):
+                action = public_action(spec)
+            elif isinstance(spec, dict):
+                action_id = str(spec.get("id", "")).strip()
+                action = public_action(action_id, spec.get("params", {})) if action_id else None
+            else:
+                action = None
+        except ValueError:
             action = None
 
         if not action:
@@ -177,10 +978,40 @@ def _rank_actions(issue_signature: str, action_specs: list[Any]) -> list[dict[st
         action["score"] = memory.get("score", 0.5)
         action["success_count"] = memory.get("success_count", 0)
         action["failure_count"] = memory.get("failure_count", 0)
+        action["_sort_index"] = sort_index
+        sort_index += 1
         actions.append(action)
 
-    actions.sort(key=lambda item: (-float(item.get("score", 0.5)), item.get("requires_admin", False), item["label"].lower()))
+    actions.sort(key=lambda item: (-float(item.get("score", 0.5)), item.get("requires_admin", False), int(item.get("_sort_index", 0)), item["label"].lower()))
+    for action in actions:
+        action.pop("_sort_index", None)
     return actions
+
+
+def _scored_action(issue_signature: str, action_id: str, params: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    ranked = _rank_actions(issue_signature, [{"id": action_id, "params": params or {}}])
+    return ranked[0] if ranked else None
+
+
+def _assistant_response_hash(text: str) -> str:
+    payload = (text or "").strip().lower().encode("utf-8", "ignore")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _action_memory_key(action: dict[str, Any]) -> str:
+    return json.dumps({"id": action.get("id"), "params": action.get("params", {})}, ensure_ascii=True, sort_keys=True)
+
+
+def _normalize_blocked_action_keys(raw_keys: set[str]) -> set[str]:
+    normalized: set[str] = set()
+    for item in raw_keys:
+        try:
+            parsed = json.loads(item)
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if isinstance(parsed, dict):
+            normalized.add(json.dumps(parsed, ensure_ascii=True, sort_keys=True))
+    return normalized
 
 
 def _default_actions_for_signature(issue_signature: str) -> list[Any]:
@@ -225,8 +1056,10 @@ def _seed_actions(issue_signature: str, actions: list[dict[str, Any]]) -> None:
 
 
 def _should_auto_run(result: dict[str, Any]) -> bool:
+    if result.get("force_manual"):
+        return False
     actions = result.get("actions", [])
-    if result.get("issue_signature") != "desktop_controls":
+    if result.get("issue_signature") not in {"desktop_controls", "automation_schedule", "developer_builder", "self_improvement"}:
         return False
     if len(actions) != 1:
         return False
@@ -246,8 +1079,7 @@ def _is_simple_greeting(message: str) -> bool:
 def _greeting_response() -> dict[str, Any]:
     return {
         "response": (
-            "Hello! I am Ctrl + You, your AI-based troubleshooter and desktop assistant. "
-            "Tell me the Windows issue, setup task, or media task you want help with."
+            "Hello! I am Ctrl + You. We can chat normally here, and if you want a Windows fix, desktop command, or media task, I can switch into action mode."
         ),
         "issue_signature": "assistant_overview",
         "actions": [],
@@ -259,8 +1091,500 @@ def _greeting_response() -> dict[str, Any]:
     }
 
 
+def _normalize_chat_lookup_text(value: Any) -> str:
+    text = str(value or "").strip().lower()
+    if not text:
+        return ""
+    text = re.sub(r"[^a-z0-9+]+", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _normalize_chat_typos(value: Any) -> str:
+    normalized = _normalize_chat_lookup_text(value)
+    if not normalized:
+        return ""
+
+    replacements = {
+        "pprice": "price",
+        "prcie": "price",
+        "prce": "price",
+        "prise": "price",
+        "ruppes": "rupees",
+        "rupess": "rupees",
+        "ruppees": "rupees",
+        "ruppe": "rupee",
+    }
+    vocabulary = ("price", "rupees", "rupee", "cost")
+    corrected_tokens: list[str] = []
+    for token in normalized.split():
+        replacement = replacements.get(token)
+        if replacement is None:
+            suggestion = difflib.get_close_matches(token, vocabulary, n=1, cutoff=0.8)
+            replacement = suggestion[0] if suggestion else token
+        corrected_tokens.append(replacement)
+    return " ".join(corrected_tokens)
+
+
+def _extract_definition_topic(message: str) -> str:
+    text = str(message or "").strip()
+    if not text:
+        return ""
+
+    match = DEFINITION_LEAD_PATTERN.match(text)
+    if match:
+        return _normalize_chat_lookup_text(match.group("topic"))
+
+    if QUESTION_PATTERN.search(text) and len(text.split()) <= 6:
+        return _normalize_chat_lookup_text(text.rstrip("?.!"))
+
+    return ""
+
+
+def _extract_embedded_command_task(message: str) -> str:
+    text = str(message or "").strip()
+    if not text or not _wants_exact_command(text):
+        return ""
+    lowered = text.lower()
+
+    delimiters = (
+        " command to ",
+        " command for ",
+        " script to ",
+        " script for ",
+        " powershell to ",
+        " powershell for ",
+        " cmd to ",
+        " cmd for ",
+        " winget to ",
+        " winget for ",
+        " choco to ",
+        " choco for ",
+        " chocolatey to ",
+        " chocolatey for ",
+    )
+    for delimiter in delimiters:
+        index = lowered.find(delimiter)
+        if index < 0:
+            continue
+        task = text[index + len(delimiter):].strip(" .!?\"'")
+        if task:
+            return task
+    return ""
+
+
+def _match_local_chat_topic(message: str) -> dict[str, Any] | None:
+    topic_text = _extract_definition_topic(message)
+    if not topic_text:
+        return None
+
+    alias_lookup: dict[str, dict[str, Any]] = {}
+    aliases: list[str] = []
+    for topic in LOCAL_CHAT_TOPICS.values():
+        for alias in topic.get("aliases", ()):
+            normalized = _normalize_chat_lookup_text(alias)
+            if normalized:
+                alias_lookup[normalized] = topic
+                aliases.append(normalized)
+
+    if topic_text in alias_lookup:
+        return dict(alias_lookup[topic_text])
+
+    match = difflib.get_close_matches(topic_text, aliases, n=1, cutoff=0.74)
+    if match:
+        return dict(alias_lookup[match[0]])
+    return None
+
+
+def _split_manual_fix_steps(text: str, limit: int = 4) -> list[str]:
+    candidates: list[str] = []
+    for line in re.split(r"(?:\r?\n)+", str(text or "")):
+        cleaned = re.sub(r"^\s*\d+\.\s*", "", line).strip()
+        cleaned = cleaned.strip("- ").strip()
+        if cleaned:
+            candidates.append(cleaned)
+
+    if not candidates:
+        for sentence in re.split(r"(?<=[.!?])\s+", str(text or "").strip()):
+            cleaned = sentence.strip()
+            if cleaned:
+                candidates.append(cleaned)
+
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for item in candidates:
+        key = item.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(item)
+        if len(deduped) >= limit:
+            break
+    return deduped
+
+
+def _resource_action_specs(resources: list[dict[str, str]], limit: int = 4) -> list[dict[str, Any]]:
+    ordered = sorted(
+        [resource for resource in resources if resource.get("url")],
+        key=lambda item: (0 if item.get("kind") == "official" else 1, item.get("label", "").lower()),
+    )
+    specs: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for resource in ordered:
+        url = str(resource.get("url", "")).strip()
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        label = str(resource.get("label", "")).strip() or "Open resource"
+        kind = str(resource.get("kind", "")).strip().lower()
+        if kind == "official":
+            summary = "Open the official support or download page in the default browser."
+        elif kind == "manual":
+            summary = "Open the manual reference page in the default browser."
+        else:
+            summary = "Open the linked resource in the default browser."
+        specs.append(
+            {
+                "id": "web.open_url",
+                "params": {
+                    "url": url,
+                    "label": label,
+                    "summary": summary,
+                },
+            }
+        )
+        if len(specs) >= limit:
+            break
+    return specs
+
+
+def _summarize_resource_priority(resources: list[dict[str, str]]) -> str:
+    if not resources:
+        return ""
+    has_official = any(str(item.get("kind", "")).lower() == "official" for item in resources)
+    has_manual = any(str(item.get("kind", "")).lower() == "manual" for item in resources)
+    if has_official and has_manual:
+        return "I put official vendor or Microsoft sources first and kept manual references as the last resort."
+    if has_official:
+        return "I put the official vendor or Microsoft sources first."
+    return "I only found manual references for this case."
+
+
+def _local_acknowledgement_response(message: str) -> dict[str, Any] | None:
+    normalized = _normalize_chat_lookup_text(message)
+    if not normalized or not ACKNOWLEDGEMENT_PATTERN.match(message or ""):
+        return None
+
+    if "normal chat thread" in normalized:
+        response = (
+            "Done. I will keep this as a normal chat thread, answer questions directly, and only switch into fix or command mode when the message clearly asks for it."
+        )
+    else:
+        response = "Done. We can keep going naturally from here."
+
+    return {
+        "response": response,
+        "issue_signature": "general_support",
+        "actions": [],
+        "manual_steps": [
+            "You can ask about something from a few messages ago and I will use the current thread as context when it is relevant.",
+            "If you switch to a Windows issue or desktop command, I will move into the safest action or fix path automatically.",
+        ],
+        "provider": "local-chat",
+        "auto_run": False,
+    }
+
+
+def _local_topic_response(message: str) -> dict[str, Any] | None:
+    topic = _match_local_chat_topic(message)
+    if not topic:
+        return None
+
+    return {
+        "response": str(topic.get("response", "")).strip(),
+        "issue_signature": "general_support",
+        "actions": [],
+        "manual_steps": [step for step in topic.get("manual_steps", []) if isinstance(step, str)][:4],
+        "provider": "local-chat",
+        "auto_run": False,
+    }
+
+
+def _assistant_architecture_response(message: str) -> dict[str, Any] | None:
+    normalized = _normalize_chat_lookup_text(message)
+    if not normalized or not ASSISTANT_ARCHITECTURE_PATTERN.search(normalized):
+        return None
+    if not (
+        QUESTION_PATTERN.search(message or "")
+        or any(token in normalized for token in ("hard", "maintain", "build", "assistant", "routine", "routines"))
+    ):
+        return None
+
+    response = (
+        "A desktop assistant like Alexa, Google Assistant, or Siri is maintainable if we keep it layered: normal conversation, "
+        "intent routing, safe local actions, memory, and optional routines. The hard part is not chat itself, it is keeping automation safe and predictable."
+    )
+    manual_steps = [
+        "Priority 1 should stay local and deterministic: commands, Windows fixes, and approved actions should run without waiting on a cloud model.",
+        "Priority 2 is official-source help: vendor downloads, Microsoft runtimes, and exact commands should come before any third-party workaround.",
+        "Priority 3 is high-risk browser automation. Selenium-style clicking can be added later, but it should stay opt-in because it is less reliable than direct commands or official links.",
+    ]
+
+    return {
+        "response": response,
+        "issue_signature": "general_support",
+        "actions": [],
+        "manual_steps": manual_steps,
+        "provider": "local-chat",
+        "auto_run": False,
+    }
+
+
+def _chat_mode_complaint_response(message: str) -> dict[str, Any] | None:
+    normalized = _normalize_chat_lookup_text(message)
+    if not normalized or not CHAT_MODE_COMPLAINT_PATTERN.search(normalized):
+        return None
+
+    return {
+        "response": (
+            "You are right. I should answer directly instead of repeating that I can chat. From here, I will treat this as a normal conversation unless you clearly ask for a Windows fix or a desktop action."
+        ),
+        "issue_signature": "general_support",
+        "actions": [],
+        "manual_steps": [
+            "Ask the next question naturally and I will answer it directly.",
+            "If you switch to something like 'open this PC' or 'fix camera not working', I will move into action mode automatically.",
+        ],
+        "provider": "local-chat",
+        "auto_run": False,
+    }
+
+
+def _environment_variable_response(message: str) -> dict[str, Any] | None:
+    normalized = _normalize_chat_lookup_text(message)
+    if not normalized or not ENVIRONMENT_VARIABLE_PATTERN.search(normalized):
+        return None
+    if not any(token in normalized for token in ("add", "new", "create", "edit", "change", "open", "set", "update")):
+        return None
+
+    action = _scored_action("desktop_controls", "app.open_known", {"app": "environment variables"})
+    if action is None:
+        return None
+
+    response = "I can open Environment Variables so you can add or edit one on this PC."
+    if any(token in normalized for token in ("add", "new", "create")):
+        response = "I can open Environment Variables so you can add a new variable on this PC."
+
+    return {
+        "response": response,
+        "issue_signature": "desktop_controls",
+        "actions": [action],
+        "manual_steps": [
+            "Use 'User variables' for just your account, or 'System variables' for all users.",
+            "Choose New or Edit, save the change, and then reopen any terminal or app that should see the updated variable.",
+        ],
+        "provider": "local-direct",
+        "auto_run": False,
+    }
+
+
+def _small_talk_response(message: str) -> dict[str, Any] | None:
+    if not SMALL_TALK_PATTERN.match(str(message or "").strip()):
+        return None
+
+    normalized = _normalize_chat_lookup_text(message)
+    if "thank" in normalized or normalized == "thx":
+        response = "You're welcome."
+    else:
+        response = "Nice. What do you want to do next?"
+
+    return {
+        "response": response,
+        "issue_signature": "general_support",
+        "actions": [],
+        "manual_steps": [],
+        "provider": "local-chat",
+        "auto_run": False,
+    }
+
+
+def _extract_price_query(message: str) -> str:
+    text = _normalize_chat_typos(message)
+    if not text:
+        return ""
+
+    for pattern in PRICE_QUERY_PATTERNS:
+        match = pattern.match(text)
+        if not match:
+            continue
+        query = str(match.group("query") or "").strip(" .!?\"'")
+        if query:
+            return query
+    return ""
+
+
+def _price_query_response(message: str) -> dict[str, Any] | None:
+    query = _extract_price_query(message)
+    if not query:
+        return None
+
+    search_query = f"{query} price"
+    search_url = f"https://www.google.com/search?q={urllib.parse.quote_plus(search_query)}"
+    action = _scored_action(
+        "general_support",
+        "web.open_url",
+        {
+            "url": search_url,
+            "label": f"Search {query} price",
+            "summary": "Open a live web search for the current price in the default browser.",
+        },
+    )
+    if action is None:
+        return None
+
+    return {
+        "response": f"I cannot verify live prices locally, but I can open a live search for {query} right away.",
+        "issue_signature": "general_support",
+        "actions": [action],
+        "manual_steps": [
+            "Check the official brand store first, then compare one or two trusted marketplaces for the current price.",
+        ],
+        "provider": "local-chat",
+        "auto_run": False,
+    }
+
+
+def _diagnostic_issue_response(message: str, issue_signature: str) -> dict[str, Any] | None:
+    normalized = _normalize_chat_lookup_text(message)
+    if issue_signature not in {"dll_runtime_missing", "driver_device", "windows_repair", "storage_cleanup", "configuration_path"}:
+        return None
+    if not SPECIFIC_ISSUE_PATTERN.search(normalized):
+        return None
+
+    try:
+        analysis = analyze_error_text(message)
+    except Exception:
+        return None
+
+    resource_specs = _resource_action_specs(list(analysis.get("resources", [])))
+    ranked_actions = _rank_actions(
+        issue_signature,
+        resource_specs + _default_actions_for_signature(issue_signature),
+    )
+
+    explanation = str(analysis.get("explanation", "")).strip()
+    resource_note = _summarize_resource_priority(list(analysis.get("resources", [])))
+    response = explanation or "I analyzed the issue and pulled together the safest next steps I can offer here."
+    if resource_note:
+        response = f"{response} {resource_note}"
+
+    manual_steps = _split_manual_fix_steps(str(analysis.get("fix", "")))
+    if not manual_steps:
+        manual_steps = [str(cause).strip() for cause in analysis.get("causes", []) if str(cause).strip()][:3]
+
+    return {
+        "response": response,
+        "issue_signature": issue_signature,
+        "actions": ranked_actions,
+        "manual_steps": manual_steps[:4],
+        "provider": "local-analysis",
+        "auto_run": False,
+    }
+
+
+def _local_general_chat_response(message: str, context: str) -> dict[str, Any] | None:
+    acknowledgement = _local_acknowledgement_response(message)
+    if acknowledgement is not None:
+        return acknowledgement
+
+    topic = _local_topic_response(message)
+    if topic is not None:
+        return topic
+
+    architecture = _assistant_architecture_response(message)
+    if architecture is not None:
+        return architecture
+
+    complaint = _chat_mode_complaint_response(message)
+    if complaint is not None:
+        return complaint
+
+    small_talk = _small_talk_response(message)
+    if small_talk is not None:
+        return small_talk
+
+    price_query = _price_query_response(message)
+    if price_query is not None:
+        return price_query
+
+    normalized = _normalize_chat_lookup_text(message)
+    if not normalized or not QUESTION_PATTERN.search(message or ""):
+        return None
+
+    follow_up = _looks_like_follow_up(message) and bool(str(context or "").strip())
+    manual_steps = [
+        "If this becomes a Windows issue or a desktop command, I will switch into local fix or action mode automatically.",
+        "If you want the exact PowerShell, cmd, winget, or choco command for something, ask for the exact command and I will surface it when I can.",
+    ]
+    if follow_up:
+        manual_steps.insert(0, "I can see earlier thread context here, so you can keep asking follow-up questions without restating everything.")
+
+    return {
+        "response": (
+            "I can stay in normal chat mode here too, but for broad open-ended knowledge I am still strongest when a cloud model is online. "
+            "Locally, I can already handle Windows help, desktop commands, app behavior, and a growing set of AI and NLP basics."
+        ),
+        "issue_signature": "general_support",
+        "actions": [],
+        "manual_steps": manual_steps[:4],
+        "provider": "local-chat",
+        "auto_run": False,
+    }
+
+
+def _embedded_command_response(message: str, context: str) -> dict[str, Any] | None:
+    task = _extract_embedded_command_task(message)
+    if not task:
+        return None
+
+    direct = _direct_desktop_response(task)
+    if direct is not None:
+        response = str(direct.get("response", "")).strip()
+        if response:
+            direct["response"] = f"{response} Since you asked for the exact command, I kept it in manual mode."
+        return direct
+
+    task_signature = _resolve_issue_signature(task, context)
+    diagnostic = _diagnostic_issue_response(task, task_signature)
+    if diagnostic is not None:
+        response = str(diagnostic.get("response", "")).strip()
+        if response:
+            diagnostic["response"] = f"{response} Since you asked for the exact command or target, I included it below."
+        return diagnostic
+
+    return None
+
+
+def _normalize_leading_verb(message: str, allowed: set[str]) -> str:
+    text = str(message or "")
+    match = re.match(r"^\s*(?P<verb>[a-z]+)", text, re.IGNORECASE)
+    if not match:
+        return text
+
+    verb = match.group("verb").lower()
+    if verb in allowed:
+        return text
+
+    suggestion = difflib.get_close_matches(verb, sorted(allowed), n=1, cutoff=0.74)
+    if not suggestion:
+        return text
+
+    start, end = match.span("verb")
+    return f"{text[:start]}{suggestion[0]}{text[end:]}"
+
+
 def _media_play_response(message: str) -> dict[str, Any] | None:
-    match = MEDIA_PLAY_PATTERN.search((message or "").strip())
+    normalized_message = _normalize_leading_verb(message, {"play", "watch", "listen", "open"})
+    match = MEDIA_PLAY_PATTERN.search((normalized_message or "").strip())
     if not match:
         return None
 
@@ -270,7 +1594,7 @@ def _media_play_response(message: str) -> dict[str, Any] | None:
     if not platform or not query:
         return None
 
-    action = public_action("media.open_platform_search", {"platform": platform, "query": query})
+    action = _scored_action("desktop_controls", "media.open_platform_search", {"platform": platform, "query": query})
     assert action is not None
     platform_label = action["label"].replace("Play on ", "")
     if platform == "youtube":
@@ -316,6 +1640,39 @@ def _media_play_response(message: str) -> dict[str, Any] | None:
     }
 
 
+def _media_transport_response(message: str) -> dict[str, Any] | None:
+    command = normalize_media_transport(message)
+    if not command:
+        return None
+
+    action = _scored_action("desktop_controls", "media.transport", {"command": command})
+    assert action is not None
+
+    if command in {"pause", "play"}:
+        response = (
+            f"I can send the system {action['label'].lower()} key right away, just like a headset button or touchpad media gesture."
+        )
+        manual_steps = [
+            "Windows forwards this to the player that currently owns media playback.",
+        ]
+    else:
+        response = (
+            f"I can send the system {action['label'].lower()} key right away, just like media keys on earbuds, keyboards, or touchpads."
+        )
+        manual_steps = [
+            "Windows forwards this to the active media session on the PC.",
+        ]
+
+    return {
+        "response": response,
+        "issue_signature": "desktop_controls",
+        "actions": [action],
+        "manual_steps": manual_steps,
+        "provider": "local-direct",
+        "auto_run": False,
+    }
+
+
 def _extract_open_request_target(message: str) -> str | None:
     match = OPEN_REQUEST_PATTERN.match((message or "").strip())
     if not match:
@@ -327,23 +1684,1185 @@ def _extract_open_request_target(message: str) -> str | None:
     return target or None
 
 
-def _direct_desktop_response(message: str) -> dict[str, Any] | None:
+def _unsupported_open_response(target: str) -> dict[str, Any]:
+    return {
+        "response": f"I recognized this as an open request, but I do not have a safe local action for '{target}' yet. I will not show unrelated repair steps for it.",
+        "issue_signature": "desktop_controls",
+        "actions": [],
+        "manual_steps": [
+            "Try a supported target like This PC, notepad, explorer, settings, display settings, sound settings, environment variables, camera, paint, photos, cmd, Spotify, Netflix, Prime Video, YouTube, Apple Music, Amazon, Google Drive, or Xbox.",
+        ],
+        "provider": "local-direct",
+        "auto_run": False,
+    }
+
+
+def _extract_website_search_query(target: str) -> str | None:
+    text = str(target or "").strip(" .!?\"'")
+    if not text:
+        return None
+
+    patterns = (
+        re.compile(r"^(?P<query>.+?)\s+(?:official\s+)?website$", re.IGNORECASE),
+        re.compile(r"^(?P<query>.+?)\s+(?:official\s+)?site$", re.IGNORECASE),
+        re.compile(r"^(?:website|site)\s+(?:for|of)\s+(?P<query>.+)$", re.IGNORECASE),
+        re.compile(r"^(?:official\s+)?website\s+(?P<query>.+)$", re.IGNORECASE),
+    )
+    for pattern in patterns:
+        match = pattern.match(text)
+        if not match:
+            continue
+        query = match.group("query").strip(" .!?\"'")
+        if query:
+            return query
+    return None
+
+
+def _normalize_toggle_target(value: str) -> str | None:
+    target = str(value or "").strip().lower()
+    if not target:
+        return None
+    target = re.sub(r"[.!?\"']", "", target)
+    target = re.sub(r"\b(?:the|my|pc|computer)\b", "", target, flags=re.IGNORECASE)
+    target = re.sub(r"\s+", " ", target).strip()
+    return TOGGLE_TARGET_ALIASES.get(target)
+
+
+def _extract_toggle_request(message: str) -> tuple[str, bool] | None:
+    text = (message or "").strip()
+    for pattern in TOGGLE_REQUEST_PATTERNS:
+        match = pattern.match(text)
+        if not match:
+            continue
+
+        target = _normalize_toggle_target(match.groupdict().get("target", ""))
+        if not target:
+            continue
+
+        state = match.groupdict().get("state")
+        if state:
+            return target, state.lower() == "on"
+
+        verb = (match.groupdict().get("verb") or "").lower()
+        if verb == "enable":
+            return target, True
+        if verb == "disable":
+            return target, False
+
+    return None
+
+
+def _toggle_manual_steps(action_id: str, enabled: bool) -> list[str]:
+    if action_id == "wireless.set_bluetooth":
+        if enabled:
+            return [
+                "This may reconnect Bluetooth headphones, keyboards, mice, or controllers.",
+                "If Bluetooth stays unavailable, check the Bluetooth settings page that opens after the action runs.",
+            ]
+        return [
+            "This may disconnect Bluetooth headphones, keyboards, mice, or controllers immediately.",
+            "Turn Bluetooth back on with the same command whenever you want those devices to reconnect.",
+        ]
+
+    if action_id == "network.set_wifi":
+        if enabled:
+            return [
+                "If you are still offline afterward, reconnect to the preferred wireless network from the Wi-Fi settings page.",
+            ]
+        return [
+            "This disconnects the PC from Wi-Fi until you turn it back on again.",
+        ]
+
+    return []
+
+
+def _seconds_from_duration(amount_text: str, unit_text: str) -> int | None:
+    try:
+        amount = int(str(amount_text or "").strip())
+    except (TypeError, ValueError):
+        return None
+    unit = str(unit_text or "").strip().lower()
+    if amount <= 0:
+        return None
+    if unit.startswith("hour") or unit.startswith("hr"):
+        return amount * 3600
+    if unit.startswith("minute") or unit.startswith("min"):
+        return amount * 60
+    return amount
+
+
+def _format_duration_text(seconds: int) -> str:
+    total_seconds = max(1, int(seconds))
+    if total_seconds >= 3600 and total_seconds % 3600 == 0:
+        hours = total_seconds // 3600
+        return f"{hours} hour{'s' if hours != 1 else ''}"
+    if total_seconds >= 60 and total_seconds % 60 == 0:
+        minutes = total_seconds // 60
+        return f"{minutes} minute{'s' if minutes != 1 else ''}"
+    return f"{total_seconds} second{'s' if total_seconds != 1 else ''}"
+
+
+def _parse_local_time(value: str) -> tuple[str, datetime] | None:
+    text = str(value or "").strip().lower()
+    if not text:
+        return None
+    now = datetime.now().astimezone()
+    for fmt in ("%I:%M %p", "%I %p", "%H:%M"):
+        try:
+            parsed = datetime.strptime(text.upper(), fmt)
+            target = now.replace(hour=parsed.hour, minute=parsed.minute, second=0, microsecond=0)
+            return target.strftime("%H:%M"), target
+        except ValueError:
+            continue
+    return None
+
+
+def _parse_relative_alarm_request(message: str) -> dict[str, Any] | None:
+    now = datetime.now().astimezone()
+    for pattern in RELATIVE_ALARM_REQUEST_PATTERNS:
+        match = pattern.match((message or "").strip())
+        if not match:
+            continue
+        seconds = _seconds_from_duration(match.group("amount"), match.group("unit"))
+        if not seconds:
+            continue
+        target = now + timedelta(seconds=seconds)
+        label = str(match.groupdict().get("label") or "").strip(" .!?\"'") or "Alarm"
+        return {
+            "time_iso": target.isoformat(),
+            "label": label,
+            "display_time": target.strftime("%I:%M:%S %p").lstrip("0"),
+            "relative_text": _format_duration_text(seconds),
+        }
+    return None
+
+
+def _normalize_schedule_kind_and_days(value: str) -> tuple[str, list[str]]:
+    text = str(value or "").strip().lower()
+    if text in {"every day", "daily"}:
+        return "daily", []
+    if text in {"every weekday", "weekdays"}:
+        return "weekly", ["MON", "TUE", "WED", "THU", "FRI"]
+    mapping = {
+        "every monday": ["MON"],
+        "every tuesday": ["TUE"],
+        "every wednesday": ["WED"],
+        "every thursday": ["THU"],
+        "every friday": ["FRI"],
+        "every saturday": ["SAT"],
+        "every sunday": ["SUN"],
+    }
+    if text in mapping:
+        return "weekly", mapping[text]
+    return "daily", []
+
+
+def _parse_timer_request(message: str) -> dict[str, Any] | None:
+    for pattern in TIMER_REQUEST_PATTERNS:
+        match = pattern.match((message or "").strip())
+        if not match:
+            continue
+        seconds = _seconds_from_duration(match.group("amount"), match.group("unit"))
+        if not seconds:
+            continue
+        label = str(match.groupdict().get("label") or "").strip(" .!?\"'")
+        return {"seconds": seconds, "label": label}
+    return None
+
+
+def _parse_alarm_request(message: str) -> dict[str, Any] | None:
+    relative_alarm = _parse_relative_alarm_request(message)
+    if relative_alarm is not None:
+        return relative_alarm
+
+    for pattern in ALARM_REQUEST_PATTERNS:
+        match = pattern.match((message or "").strip())
+        if not match:
+            continue
+        parsed_time = _parse_local_time(match.group("time"))
+        if not parsed_time:
+            continue
+        _time_hhmm, target = parsed_time
+        day = str(match.groupdict().get("day") or "").strip().lower()
+        now = datetime.now().astimezone()
+        if day == "tomorrow":
+            target = target + timedelta(days=1)
+        elif target <= now:
+            target = target + timedelta(days=1)
+        label = str(match.groupdict().get("label") or "").strip(" .!?\"'") or "Alarm"
+        return {"time_iso": target.isoformat(), "label": label, "display_time": target.strftime("%I:%M %p")}
+    return None
+
+
+def _current_time_response(message: str) -> dict[str, Any] | None:
+    if not CURRENT_TIME_PATTERN.match((message or "").strip()):
+        return None
+
+    now = datetime.now().astimezone()
+    time_text = now.strftime("%I:%M:%S %p").lstrip("0")
+    date_text = now.strftime("%A, %d %b %Y")
+    timezone_text = now.tzname() or "local time"
+    return {
+        "response": f"It is {time_text} on {date_text} ({timezone_text}).",
+        "issue_signature": "general_support",
+        "actions": [],
+        "manual_steps": [],
+        "provider": "local-time",
+        "auto_run": False,
+    }
+
+
+def _parse_self_improvement_request(message: str) -> dict[str, str] | None:
+    text = (message or "").strip()
+    if not text:
+        return None
+
+    if SELF_IMPROVEMENT_LIST_PATTERN.match(text):
+        return {"mode": "list"}
+
+    remove_match = SELF_IMPROVEMENT_REMOVE_PATTERN.match(text)
+    if remove_match:
+        query = str(remove_match.group("query") or "").strip(" .!?\"'")
+        if query:
+            return {"mode": "remove", "query": query}
+
+    for pattern in SELF_IMPROVEMENT_STATUS_PATTERNS:
+        status_match = pattern.match(text)
+        if not status_match:
+            continue
+        query = str(status_match.group("query") or "").strip(" .!?\"'")
+        status = str(status_match.group("status") or "").strip().lower()
+        if query and status:
+            return {"mode": "status", "query": query, "status": status}
+
+    for pattern in SELF_IMPROVEMENT_CREATE_PATTERNS:
+        create_match = pattern.match(text)
+        if not create_match:
+            continue
+        instruction = str(create_match.group("instruction") or "").strip(" .!?")
+        if instruction:
+            return {"mode": "create", "instruction": instruction}
+
+    if SELF_IMPROVEMENT_OVERVIEW_PATTERN.search(text):
+        return {"mode": "overview"}
+
+    return None
+
+
+def _local_self_improvement_spec(instruction: str, existing_item: dict[str, Any] | None = None) -> dict[str, Any]:
+    cleaned = re.sub(r"\s+", " ", str(instruction or "").strip()).strip(" .!?")
+    title_seed = cleaned or "Improve the assistant"
+    title_seed = re.sub(r"^(?:to|by|for)\s+", "", title_seed, flags=re.IGNORECASE)
+    title = title_seed[:1].upper() + title_seed[1:]
+    if len(title) > 72:
+        title = title[:69].rstrip() + "..."
+    if not title.lower().startswith(("improve", "fix", "reduce", "support", "add", "learn")):
+        title = f"Improve {title[:64]}".strip()
+
+    lowered = cleaned.lower()
+    tags: list[str] = []
+    for token, tag in (
+        ("chat", "chat"),
+        ("voice", "voice"),
+        ("tool", "tools"),
+        ("code", "code"),
+        ("feedback", "feedback"),
+        ("automation", "automation"),
+        ("routine", "automation"),
+        ("timer", "automation"),
+        ("alarm", "automation"),
+        ("ui", "ui"),
+        ("design", "ui"),
+        ("performance", "performance"),
+        ("loading", "performance"),
+        ("speed", "performance"),
+        ("screen", "vision"),
+        ("screenshot", "vision"),
+    ):
+        if token in lowered and tag not in tags:
+            tags.append(tag)
+
+    priority = "medium"
+    if any(keyword in lowered for keyword in ("every", "all over", "frequently", "always", "critical", "serious")):
+        priority = "high"
+
+    suggested_changes = [
+        "Turn this request into a tracked backlog item instead of leaving it in chat only.",
+        "Use future assistant feedback and failure patterns to reprioritize this upgrade automatically.",
+    ]
+    if "code" in lowered or "patch" in lowered:
+        suggested_changes.insert(0, "Favor capability-building or code-path changes over another canned response.")
+
+    summary = cleaned or "Improve the assistant based on this request."
+    if existing_item:
+        summary = f"Update the existing improvement item so it now focuses on: {summary}"
+
+    return {
+        "title": title,
+        "summary": summary,
+        "priority": priority,
+        "tags": tags[:6],
+        "suggested_changes": suggested_changes[:5],
+    }
+
+
+def _self_improvement_prompt(instruction: str, existing_item: dict[str, Any] | None = None) -> str:
+    existing_payload = ""
+    if existing_item:
+        existing_payload = f"\nExisting improvement item to update:\n{json.dumps(existing_item, ensure_ascii=True)}\n"
+    return (
+        "You design self-improvement backlog items for a Windows desktop assistant.\n"
+        "Return strict JSON only.\n"
+        "Schema: {\n"
+        '  "title": string,\n'
+        '  "summary": string,\n'
+        '  "priority": "low" | "medium" | "high",\n'
+        '  "tags": [string],\n'
+        '  "suggested_changes": [string]\n'
+        "}\n"
+        "Rules:\n"
+        "- Write a concise title a human could recognize later.\n"
+        "- Summary should describe the improvement clearly, not as a command to the user.\n"
+        "- suggested_changes should be 2 to 5 concrete internal upgrade ideas.\n"
+        "- Prefer durable capability improvements over one-off wording tweaks.\n"
+        f"{existing_payload}"
+        f"Instruction: {instruction}"
+    )
+
+
+def _openai_self_improvement_spec(instruction: str, existing_item: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    client, _message = _get_openai_client()
+    if client is None:
+        return None
+    try:
+        response = client.responses.create(
+            model=OPENAI_MODEL,
+            input=_self_improvement_prompt(instruction, existing_item),
+            text={"format": {"type": "json_object"}},
+        )
+        raw_text = (getattr(response, "output_text", "") or "").strip()
+        payload = json.loads(_extract_json(raw_text))
+    except Exception as exc:
+        _remember_runtime_error("openai", _friendly_provider_error("openai", exc))
+        return None
+    _clear_runtime_error("openai")
+    return payload if isinstance(payload, dict) else None
+
+
+def _gemini_self_improvement_spec(instruction: str, existing_item: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    client, _message = _get_gemini_client()
+    if client is None:
+        return None
+    try:
+        request_kwargs: dict[str, Any] = {
+            "model": GEMINI_MODEL,
+            "contents": _self_improvement_prompt(instruction, existing_item),
+        }
+        if genai_types is not None:
+            request_kwargs["config"] = genai_types.GenerateContentConfig(response_mime_type="application/json")
+        response = client.models.generate_content(**request_kwargs)
+        raw_text = (response.text or "").strip()
+        payload = json.loads(_extract_json(raw_text))
+    except Exception as exc:
+        _remember_runtime_error("gemini", _friendly_provider_error("gemini", exc))
+        return None
+    _clear_runtime_error("gemini")
+    return payload if isinstance(payload, dict) else None
+
+
+def _self_improvement_spec(instruction: str, provider_preference: str, existing_item: dict[str, Any] | None = None) -> tuple[dict[str, Any], str]:
+    preferred = _normalize_provider_preference(provider_preference)
+    provider, _status, statuses = _resolve_provider(preferred)
+    candidates: list[str] = []
+    if provider in {"openai", "gemini"}:
+        candidates.append(provider)
+    for name in REMOTE_PROVIDER_ORDER:
+        if name not in candidates and statuses.get(name, {}).get("available"):
+            candidates.append(name)
+
+    for name in candidates:
+        payload = _openai_self_improvement_spec(instruction, existing_item) if name == "openai" else _gemini_self_improvement_spec(instruction, existing_item)
+        if payload and str(payload.get("title") or "").strip() and str(payload.get("summary") or "").strip():
+            return payload, name
+    return _local_self_improvement_spec(instruction, existing_item), "local"
+
+
+def _self_improvement_response(message: str, provider_preference: str) -> dict[str, Any] | None:
+    request = _parse_self_improvement_request(message)
+    if request is None:
+        return None
+
+    if request["mode"] == "list":
+        action = _scored_action("self_improvement", "improvement.list_items", {})
+        assert action is not None
+        return {
+            "response": "I can show the assistant self-improvement backlog now.",
+            "issue_signature": "self_improvement",
+            "actions": [action],
+            "manual_steps": [
+                "These items can come from direct upgrade requests or from bad replies you marked as unhelpful.",
+            ],
+            "provider": "improvement-local",
+            "auto_run": False,
+        }
+
+    if request["mode"] == "overview":
+        items = list_self_improvements(limit=4)
+        action = _scored_action("self_improvement", "improvement.list_items", {})
+        assert action is not None
+        manual_steps = []
+        if items:
+            manual_steps.append("Top current items: " + "; ".join(str(item.get("title") or "") for item in items[:3] if str(item.get("title") or "").strip()))
+        else:
+            manual_steps.append("I do not have a saved self-improvement backlog yet, but I can start one from this request or from your thumbs-down feedback.")
+        return {
+            "response": "I can keep a real self-improvement backlog for the assistant and use feedback to grow it over time.",
+            "issue_signature": "self_improvement",
+            "actions": [action],
+            "manual_steps": manual_steps[:4],
+            "provider": "improvement-local",
+            "auto_run": False,
+        }
+
+    if request["mode"] == "remove":
+        action = _scored_action("self_improvement", "improvement.remove_item", {"query": request["query"]})
+        assert action is not None
+        return {
+            "response": f"I can remove the self-improvement item matching {request['query']} now.",
+            "issue_signature": "self_improvement",
+            "actions": [action],
+            "manual_steps": [],
+            "provider": "improvement-local",
+            "auto_run": False,
+        }
+
+    if request["mode"] == "status":
+        action = _scored_action("self_improvement", "improvement.update_status", {"query": request["query"], "status": request["status"]})
+        assert action is not None
+        return {
+            "response": f"I can mark the self-improvement item matching {request['query']} as {request['status']} now.",
+            "issue_signature": "self_improvement",
+            "actions": [action],
+            "manual_steps": [],
+            "provider": "improvement-local",
+            "auto_run": False,
+        }
+
+    payload, drafting_provider = _self_improvement_spec(request["instruction"], provider_preference)
+    params = {
+        "title": payload.get("title", ""),
+        "summary": payload.get("summary", ""),
+        "priority": payload.get("priority", "medium"),
+        "status": "planned",
+        "tags": payload.get("tags", []),
+        "source": "user_request",
+        "suggested_changes": payload.get("suggested_changes", []),
+    }
+    action = _scored_action("self_improvement", "improvement.save_item", params)
+    assert action is not None
+    manual_steps = []
+    tags = payload.get("tags", []) if isinstance(payload.get("tags"), list) else []
+    if tags:
+        manual_steps.append("Tags: " + ", ".join(str(tag).strip() for tag in tags if str(tag).strip()))
+    for change in payload.get("suggested_changes", [])[:2]:
+        if str(change).strip():
+            manual_steps.append(str(change).strip())
+    return {
+        "response": f"I turned that into a tracked self-improvement item called {payload.get('title', 'assistant upgrade')} and can save it now.",
+        "issue_signature": "self_improvement",
+        "actions": [action],
+        "manual_steps": manual_steps[:4],
+        "provider": f"improvement-{drafting_provider}",
+        "auto_run": False,
+    }
+
+
+def capture_response_feedback_improvement(
+    issue_signature: str,
+    issue_text: str,
+    response_text: str,
+    action_keys: list[str] | None = None,
+    provider_preference: str = "auto",
+) -> dict[str, Any] | None:
+    issue_text = str(issue_text or "").strip()
+    response_text = str(response_text or "").strip()
+    if not issue_text and not response_text:
+        return None
+
+    action_summary = ", ".join(str(key).strip() for key in (action_keys or []) if str(key).strip())
+    instruction = (
+        f"The user disliked this assistant response. "
+        f"Issue signature: {issue_signature or 'general_support'}. "
+        f"User issue text: {issue_text or 'n/a'}. "
+        f"Assistant response: {response_text or 'n/a'}."
+    )
+    if action_summary:
+        instruction += f" Suggested actions that were attached: {action_summary}."
+    instruction += " Create a durable self-improvement item so the assistant gets better next time."
+
+    payload, drafting_provider = _self_improvement_spec(instruction, provider_preference)
+    saved = save_self_improvement(
+        {
+            "query": payload.get("title", ""),
+            "title": payload.get("title") or (issue_text[:72] if issue_text else "Improve disliked response handling"),
+            "summary": payload.get("summary") or instruction,
+            "priority": payload.get("priority", "medium"),
+            "status": "planned",
+            "tags": payload.get("tags", []),
+            "source": f"response_feedback:{issue_signature or 'general_support'}",
+            "suggested_changes": payload.get("suggested_changes", []),
+            "feedback_increment": 1,
+            "last_feedback_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+        }
+    )
+    saved["draft_provider"] = drafting_provider
+    return saved
+
+
+def _parse_builder_request(message: str) -> dict[str, str] | None:
+    text = (message or "").strip()
+    if not text:
+        return None
+
+    if BUILDER_LIST_TOOLS_PATTERN.match(text):
+        return {"mode": "list"}
+
+    remove_match = BUILDER_REMOVE_TOOL_PATTERN.match(text)
+    if remove_match:
+        query = str(remove_match.group("query") or "").strip(" .!?\"'")
+        if query:
+            return {"mode": "remove", "query": query}
+
+    update_match = BUILDER_UPDATE_TOOL_PATTERN.match(text)
+    if update_match:
+        query = str(update_match.group("query") or "").strip(" .!?\"'")
+        instruction = str(update_match.group("instruction") or "").strip(" .!?")
+        if query and instruction:
+            return {"mode": "update", "query": query, "instruction": instruction}
+
+    add_match = BUILDER_ADD_TOOL_PATTERN.match(text)
+    if add_match:
+        instruction = str(add_match.group("instruction") or "").strip(" .!?")
+        if instruction:
+            return {"mode": "create", "instruction": instruction}
+
+    return None
+
+
+def _builder_tool_prompt(instruction: str, existing_tool: dict[str, Any] | None = None) -> str:
+    existing_payload = ""
+    if existing_tool:
+        existing_payload = f"\nExisting tool to update:\n{json.dumps(existing_tool, ensure_ascii=True)}\n"
+    return (
+        "You design runtime tools for a Windows desktop assistant.\n"
+        "Return strict JSON only.\n"
+        "Schema: {\n"
+        '  "label": string,\n'
+        '  "summary": string,\n'
+        '  "kind": "cmd" | "powershell" | "uri" | "url",\n'
+        '  "requires_admin": boolean,\n'
+        '  "risk": "none" | "low" | "medium" | "high",\n'
+        '  "aliases": [string],\n'
+        '  "command": [string],\n'
+        '  "script": string,\n'
+        '  "target": string\n'
+        "}\n"
+        "Rules:\n"
+        "- Prefer uri/url/cmd over powershell when possible.\n"
+        "- For kind=cmd, fill command and leave script/target empty.\n"
+        "- For kind=powershell, fill script and leave command/target empty.\n"
+        "- For kind=uri or kind=url, fill target and leave command/script empty.\n"
+        "- Give short practical aliases that a human would type.\n"
+        "- Use exact Windows-safe targets or commands, not placeholders.\n"
+        "- If the instruction is about editing project files or code, powershell is allowed.\n"
+        f"{existing_payload}"
+        f"Instruction: {instruction}"
+    )
+
+
+def _openai_builder_tool_spec(instruction: str, existing_tool: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    client, _message = _get_openai_client()
+    if client is None:
+        return None
+    try:
+        response = client.responses.create(
+            model=OPENAI_MODEL,
+            input=_builder_tool_prompt(instruction, existing_tool),
+            text={"format": {"type": "json_object"}},
+        )
+        raw_text = (getattr(response, "output_text", "") or "").strip()
+        payload = json.loads(_extract_json(raw_text))
+    except Exception as exc:
+        _remember_runtime_error("openai", _friendly_provider_error("openai", exc))
+        return None
+    _clear_runtime_error("openai")
+    return payload if isinstance(payload, dict) else None
+
+
+def _gemini_builder_tool_spec(instruction: str, existing_tool: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    client, _message = _get_gemini_client()
+    if client is None:
+        return None
+    try:
+        request_kwargs: dict[str, Any] = {
+            "model": GEMINI_MODEL,
+            "contents": _builder_tool_prompt(instruction, existing_tool),
+        }
+        if genai_types is not None:
+            request_kwargs["config"] = genai_types.GenerateContentConfig(response_mime_type="application/json")
+        response = client.models.generate_content(**request_kwargs)
+        raw_text = (response.text or "").strip()
+        payload = json.loads(_extract_json(raw_text))
+    except Exception as exc:
+        _remember_runtime_error("gemini", _friendly_provider_error("gemini", exc))
+        return None
+    _clear_runtime_error("gemini")
+    return payload if isinstance(payload, dict) else None
+
+
+def _builder_tool_spec(instruction: str, provider_preference: str, existing_tool: dict[str, Any] | None = None) -> tuple[dict[str, Any] | None, str]:
+    preferred = _normalize_provider_preference(provider_preference)
+    provider, _status, statuses = _resolve_provider(preferred)
+    candidates: list[str] = []
+    if provider in {"openai", "gemini"}:
+        candidates.append(provider)
+    for name in REMOTE_PROVIDER_ORDER:
+        if name not in candidates and statuses.get(name, {}).get("available"):
+            candidates.append(name)
+
+    for name in candidates:
+        if name == "openai":
+            payload = _openai_builder_tool_spec(instruction, existing_tool)
+        else:
+            payload = _gemini_builder_tool_spec(instruction, existing_tool)
+        if payload:
+            return payload, name
+    return None, "local"
+
+
+def _builder_tool_response(message: str, provider_preference: str) -> dict[str, Any] | None:
+    request = _parse_builder_request(message)
+    if request is None:
+        return None
+
+    if request["mode"] == "list":
+        action = _scored_action("developer_builder", "builder.list_custom_tools", {})
+        assert action is not None
+        return {
+            "response": "I can show the custom tools the assistant has learned so far.",
+            "issue_signature": "developer_builder",
+            "actions": [action],
+            "manual_steps": [
+                "These runtime tools can be added, updated, or removed without hardcoding them into the source first.",
+            ],
+            "provider": "builder-local",
+            "auto_run": False,
+        }
+
+    if request["mode"] == "remove":
+        action = _scored_action("developer_builder", "builder.remove_custom_tool", {"query": request["query"]})
+        assert action is not None
+        return {
+            "response": f"I can remove the custom tool matching {request['query']} now.",
+            "issue_signature": "developer_builder",
+            "actions": [action],
+            "manual_steps": [],
+            "provider": "builder-local",
+            "auto_run": False,
+        }
+
+    existing_tool = None
+    if request["mode"] == "update":
+        action_id = normalize_custom_tool_name(request["query"])
+        if not action_id:
+            return {
+                "response": f"I could not find a learned custom tool matching {request['query']}.",
+                "issue_signature": "developer_builder",
+                "actions": [],
+                "manual_steps": [
+                    "Ask me to list custom tools first, then use one of those names or aliases in the update request.",
+                ],
+                "provider": "builder-local",
+                "auto_run": False,
+            }
+        existing_tool = get_custom_tool(action_id) or {"id": action_id}
+
+    payload, builder_provider = _builder_tool_spec(request["instruction"], provider_preference, existing_tool)
+    if not payload:
+        return {
+            "response": "I could not design a new runtime tool right now because no remote builder model is available.",
+            "issue_signature": "developer_builder",
+            "actions": [],
+            "manual_steps": [
+                "Make sure OpenAI or Gemini is available, then try the builder request again.",
+            ],
+            "provider": "builder-local",
+            "auto_run": False,
+        }
+
+    params = {
+        "tool_id": (existing_tool or {}).get("id", ""),
+        "label": payload.get("label", ""),
+        "summary": payload.get("summary", ""),
+        "kind": payload.get("kind", ""),
+        "aliases": payload.get("aliases", []),
+        "requires_admin": payload.get("requires_admin", False),
+        "risk": payload.get("risk", "low"),
+        "command": payload.get("command", []),
+        "script": payload.get("script", ""),
+        "target": payload.get("target", ""),
+    }
+    action = _scored_action("developer_builder", "builder.save_custom_tool", params)
+    assert action is not None
+
+    aliases = payload.get("aliases", []) if isinstance(payload.get("aliases"), list) else []
+    alias_text = ", ".join(str(alias).strip() for alias in aliases if str(alias).strip())
+    manual_steps = []
+    if alias_text:
+        manual_steps.append(f"Likely triggers: {alias_text}")
+    if payload.get("kind") == "powershell":
+        manual_steps.append("This learned tool uses PowerShell, so it can do deeper Windows or project-file work than a simple open command.")
+
+    response = f"I designed a new runtime tool called {payload.get('label', 'custom tool')} and can save it now."
+    if request["mode"] == "update":
+        response = f"I redesigned the tool matching {request['query']} and can save the updated version now."
+
+    return {
+        "response": response,
+        "issue_signature": "developer_builder",
+        "actions": [action],
+        "manual_steps": manual_steps[:4],
+        "provider": f"builder-{builder_provider}",
+        "auto_run": False,
+    }
+
+
+def _custom_tool_response(message: str) -> dict[str, Any] | None:
+    tool = resolve_custom_tool_request(message)
+    if not tool:
+        return None
+    action = _scored_action("desktop_controls", str(tool.get("id") or ""), {})
+    if action is None:
+        return None
+    kind_label = str(tool.get("kind") or "tool").lower()
+    return {
+        "response": f"I can run the learned {kind_label} tool {tool.get('label', 'custom tool')} right away.",
+        "issue_signature": "desktop_controls",
+        "actions": [action],
+        "manual_steps": [],
+        "provider": "local-custom",
+        "auto_run": False,
+    }
+
+
+def _routine_action_from_task(task: str) -> tuple[dict[str, Any], str] | None:
+    nested = _direct_desktop_response(task, allow_greeting=False)
+    if not nested:
+        return None
+    actions = list(nested.get("actions") or [])
+    if not actions:
+        return None
+    action = actions[0]
+    return action, str(nested.get("response") or "").strip()
+
+
+def _parse_routine_request(message: str) -> dict[str, Any] | None:
+    for pattern in ROUTINE_REQUEST_PATTERNS:
+        match = pattern.match((message or "").strip())
+        if not match:
+            continue
+        parsed_time = _parse_local_time(match.group("time"))
+        if not parsed_time:
+            continue
+        time_hhmm, _target = parsed_time
+        schedule_kind, days = _normalize_schedule_kind_and_days(match.group("schedule"))
+        task = str(match.group("task") or "").strip(" .!?\"'")
+        action_match = _routine_action_from_task(task)
+        if not action_match:
+            continue
+        action, nested_response = action_match
+        label = str(match.groupdict().get("label") or "").strip(" .!?\"'") or action.get("label", "Routine")
+        return {
+            "label": label,
+            "schedule_kind": schedule_kind,
+            "days": days,
+            "time_hhmm": time_hhmm,
+            "action_id": action["id"],
+            "action_params": action.get("params", {}),
+            "task_text": task,
+            "task_response": nested_response,
+        }
+    return None
+
+
+def _schedule_list_request(message: str) -> str | None:
+    match = LIST_SCHEDULE_PATTERN.search(message or "")
+    if not match:
+        return None
+    kind = str(match.group("kind") or "").strip().lower()
+    if kind.endswith("s"):
+        kind = kind[:-1]
+    return kind
+
+
+def _schedule_cancel_request(message: str) -> dict[str, str] | None:
+    match = CANCEL_SCHEDULE_PATTERN.match((message or "").strip())
+    if not match:
+        return None
+    kind = str(match.groupdict().get("kind") or "").strip().lower()
+    query = str(match.groupdict().get("query") or "").strip(" .!?\"'")
+    if not kind and not query:
+        return None
+    return {"kind": kind, "query": query}
+
+
+def _schedule_response(message: str) -> dict[str, Any] | None:
+    timer = _parse_timer_request(message)
+    if timer is not None:
+        action = _scored_action("automation_schedule", "schedule.create_timer", timer)
+        assert action is not None
+        duration_text = _format_duration_text(timer["seconds"])
+        label = str(timer.get("label") or "").strip()
+        response = f"I can start a timer for {duration_text} now."
+        if label:
+            response = f"I can start a timer for {duration_text} named {label} now."
+        return {
+            "response": response,
+            "issue_signature": "automation_schedule",
+            "actions": [action],
+            "manual_steps": ["The local clock service will alert you when the timer finishes, even if the app window is not in front."],
+            "provider": "local-direct",
+            "auto_run": False,
+        }
+
+    alarm = _parse_alarm_request(message)
+    if alarm is not None:
+        action = _scored_action("automation_schedule", "schedule.create_alarm", {
+            "time_iso": alarm["time_iso"],
+            "label": alarm["label"],
+        })
+        assert action is not None
+        response = f"I can set that alarm for {alarm['display_time']} now."
+        relative_text = str(alarm.get("relative_text") or "").strip()
+        if relative_text:
+            response = f"I can set an alarm for {relative_text} from now."
+        return {
+            "response": response,
+            "issue_signature": "automation_schedule",
+            "actions": [action],
+            "manual_steps": ["The local clock service will trigger a desktop alert when the alarm time arrives."],
+            "provider": "local-direct",
+            "auto_run": False,
+        }
+
+    routine = _parse_routine_request(message)
+    if routine is not None:
+        action = _scored_action("automation_schedule", "schedule.create_routine", {
+            "label": routine["label"],
+            "schedule_kind": routine["schedule_kind"],
+            "time_hhmm": routine["time_hhmm"],
+            "days": routine["days"],
+            "action_id": routine["action_id"],
+            "action_params": routine["action_params"],
+        })
+        assert action is not None
+        when = (
+            f"every {', '.join(routine['days'])} at {routine['time_hhmm']}"
+            if routine["schedule_kind"] == "weekly"
+            else f"every day at {routine['time_hhmm']}"
+        )
+        return {
+            "response": f"I can create a routine for {routine['label']} that runs {when}.",
+            "issue_signature": "automation_schedule",
+            "actions": [action],
+            "manual_steps": [
+                f"Routine task: {routine['task_text']}",
+                "This reuses the same local action layer the assistant already uses for apps, settings pages, and safe desktop commands.",
+            ],
+            "provider": "local-direct",
+            "auto_run": False,
+        }
+
+    list_kind = _schedule_list_request(message)
+    if list_kind:
+        action = _scored_action("automation_schedule", "schedule.list_entries", {"kind": list_kind})
+        assert action is not None
+        return {
+            "response": f"I can pull your current {list_kind}s now.",
+            "issue_signature": "automation_schedule",
+            "actions": [action],
+            "manual_steps": [],
+            "provider": "local-direct",
+            "auto_run": False,
+        }
+
+    cancel_request = _schedule_cancel_request(message)
+    if cancel_request and (cancel_request["kind"] or cancel_request["query"]):
+        action = _scored_action("automation_schedule", "schedule.cancel_entry", cancel_request)
+        assert action is not None
+        target_text = cancel_request["kind"] or "automation"
+        return {
+            "response": f"I can cancel that {target_text} now.",
+            "issue_signature": "automation_schedule",
+            "actions": [action],
+            "manual_steps": [],
+            "provider": "local-direct",
+            "auto_run": False,
+        }
+
+    return None
+
+
+def _storage_pressure_response() -> dict[str, Any]:
+    actions = _rank_actions(
+        "storage_cleanup",
+        [
+            "storage.open_storage_settings",
+            "storage.disk_cleanup",
+            "config.open_apps_features",
+        ],
+    )
+    return {
+        "response": (
+            "Your request sounds like the C drive is running low on space. "
+            "I can start with the safest cleanup steps here: open Storage Settings, launch Disk Cleanup, and review large installed apps."
+        ),
+        "issue_signature": "storage_cleanup",
+        "actions": actions,
+        "manual_steps": [
+            "Open Storage Settings first to see what is using space on the system drive.",
+            "Use Disk Cleanup next for temporary files, update leftovers, and recycle bin cleanup.",
+        ],
+        "provider": "local-direct",
+        "auto_run": False,
+    }
+
+
+def _maybe_attach_exact_command(message: str, result: dict[str, Any]) -> dict[str, Any]:
+    if not _wants_exact_command(message):
+        return result
+
+    previews: list[str] = []
+    for action in list(result.get("actions", []))[:3]:
+        try:
+            preview = command_preview(action.get("id", ""), action.get("params", {}))
+        except Exception:
+            preview = None
+        if not preview:
+            continue
+        shell = str(preview.get("shell", "")).strip().lower()
+        shell_label = {
+            "cmd": "Command Prompt",
+            "powershell": "PowerShell",
+            "uri": "URI target",
+            "url": "URL",
+            "media": "Media target",
+        }.get(shell, shell.title() or "Command")
+        previews.append(f"Exact {shell_label}: {preview.get('command', '')}")
+
+    if not previews:
+        return result
+
+    manual_steps = [step for step in result.get("manual_steps", []) if isinstance(step, str)]
+    merged_steps: list[str] = []
+    seen_steps: set[str] = set()
+    for step in previews + manual_steps:
+        normalized = step.strip().lower()
+        if not normalized or normalized in seen_steps:
+            continue
+        seen_steps.add(normalized)
+        merged_steps.append(step)
+    result["manual_steps"] = merged_steps[:4]
+    response = str(result.get("response", "")).strip()
+    if response and "exact" not in response.lower():
+        result["response"] = f"{response} I also included the exact command or target below."
+    result["force_manual"] = True
+    return result
+
+
+def _apply_response_memory(message: str, result: dict[str, Any]) -> dict[str, Any]:
+    issue_signature = str(result.get("issue_signature", "")).strip() or "general_support"
+    memory = response_feedback_context(issue_signature, message)
+    blocked_action_keys = _normalize_blocked_action_keys(set(memory.get("blocked_action_keys", set())))
+    blocked_response_hashes = set(memory.get("blocked_response_hashes", set()))
+
+    actions = list(result.get("actions", []))
+    filtered_actions = [action for action in actions if _action_memory_key(action) not in blocked_action_keys]
+    blocked_actions_removed = len(filtered_actions) != len(actions)
+    blocked_response = _assistant_response_hash(str(result.get("response", ""))) in blocked_response_hashes
+
+    if blocked_actions_removed:
+        result["actions"] = filtered_actions
+
+    if blocked_actions_removed and filtered_actions:
+        manual_steps = [step for step in result.get("manual_steps", []) if isinstance(step, str)]
+        manual_steps.insert(
+            0,
+            "I skipped an approach you previously marked as unhelpful and moved the remaining options higher.",
+        )
+        result["manual_steps"] = manual_steps[:4]
+        if result.get("provider") == "local":
+            result["provider"] = "local-ranked"
+
+    if blocked_response or (blocked_actions_removed and not filtered_actions):
+        result["response"] = (
+            "I am not repeating the same answer you marked as unhelpful for a similar issue. "
+            "I can try a different path now, or I can give you the exact PowerShell, Command Prompt, winget, or Chocolatey command for the older approach if you still want it."
+        )
+        result["actions"] = filtered_actions
+        result["manual_steps"] = [
+            "Tell me what changed after the earlier attempt so I can switch to a different fix path.",
+            "If you still want the older approach, ask for the exact command and I will give it directly.",
+        ]
+        result["provider"] = "local-memory"
+        result["auto_run"] = False
+
+    return result
+
+
+def _finalize_chat_result(message: str, result: dict[str, Any], *, allow_refresh: bool) -> dict[str, Any]:
+    result = _apply_response_memory(message, result)
+    _seed_actions(result["issue_signature"], result.get("actions", []))
+    result["auto_run"] = _should_auto_run(result)
+    result["system_summary"] = _system_snapshot(allow_refresh=allow_refresh)
+    result.pop("force_manual", None)
+    return result
+
+
+def _looks_like_follow_up(message: str) -> bool:
+    normalized = (message or "").strip().lower()
+    if not normalized:
+        return False
+    return len(normalized.split()) <= 14 and bool(FOLLOW_UP_CONTEXT_PATTERN.search(normalized))
+
+
+def _resolve_issue_signature(message: str, context: str) -> str:
+    message_signature = detect_issue_signature(message)
+    if message_signature != "general_support":
+        return message_signature
+
+    if _looks_like_follow_up(message) and context.strip():
+        context_signature = detect_issue_signature(context)
+        if context_signature != "general_support":
+            return context_signature
+
+    return "general_support"
+
+
+def _wants_exact_command(message: str) -> bool:
+    return bool(EXACT_COMMAND_PATTERN.search(message or ""))
+
+
+def _install_tool_response(message: str) -> dict[str, Any] | None:
     normalized = (message or "").strip().lower()
     if not normalized:
         return None
 
-    if _is_simple_greeting(message):
+    tool_name = normalize_install_tool_name(normalized)
+    if not tool_name and any(token in normalized for token in ("christitus", "chirstitus", "chris titus", "winutil", "win util")):
+        tool_name = "christitus_winutil"
+    if not tool_name:
+        return None
+
+    details = get_install_tool_details(tool_name)
+    if not details:
+        return None
+
+    actions = _rank_actions(
+        "desktop_controls",
+        [
+            "tool.open_christitus_winutil_docs",
+            "tool.run_christitus_winutil",
+        ],
+    )
+    manual_steps = []
+    command = str(details.get("command", "")).strip()
+    if command:
+        manual_steps.append(f"Exact PowerShell command: {command}")
+    docs_url = str(details.get("docs_url", "")).strip()
+    if docs_url:
+        manual_steps.append("Use the documentation link first if you want to review what the tool changes before running it.")
+
+    response = (
+        f"I recognized this as a request for {details.get('label', 'that tool')}. "
+        "I can open the official docs first, or prepare the official PowerShell launcher below."
+    )
+    if _wants_exact_command(message) and command:
+        response = (
+            f"I recognized this as a request for {details.get('label', 'that tool')}. "
+            "The exact PowerShell command is included below, and I also prepared the official docs/run options."
+        )
+
+    return {
+        "response": response,
+        "issue_signature": "desktop_controls",
+        "actions": actions,
+        "manual_steps": manual_steps[:4],
+        "provider": "local-direct",
+        "auto_run": False,
+    }
+
+
+def _direct_desktop_response(message: str, *, allow_greeting: bool = True) -> dict[str, Any] | None:
+    normalized = (message or "").strip().lower()
+    if not normalized:
+        return None
+
+    if allow_greeting and _is_simple_greeting(message):
         return _greeting_response()
+
+    current_time = _current_time_response(message)
+    if current_time is not None:
+        return current_time
+
+    custom_tool = _custom_tool_response(message)
+    if custom_tool is not None:
+        return custom_tool
 
     media = _media_play_response(message)
     if media is not None:
         return media
 
+    transport = _media_transport_response(message)
+    if transport is not None:
+        return transport
+
+    install_tool = _install_tool_response(message)
+    if install_tool is not None:
+        return install_tool
+
+    schedule = _schedule_response(message)
+    if schedule is not None:
+        return schedule
+
+    env_var = _environment_variable_response(message)
+    if env_var is not None:
+        return env_var
+
+    if STORAGE_PRESSURE_PATTERN.search(normalized):
+        return _storage_pressure_response()
+
+    toggle_request = _extract_toggle_request(message)
+    if toggle_request is not None:
+        action_id, enabled = toggle_request
+        action = _scored_action("desktop_controls", action_id, {"enabled": enabled})
+        assert action is not None
+        feature_label = TOGGLE_TARGET_LABELS[action_id]
+        state_label = "on" if enabled else "off"
+        return {
+            "response": f"I can turn {feature_label} {state_label} on this PC. Because this can disconnect devices or networks, it stays as a reviewed system action.",
+            "issue_signature": "desktop_controls",
+            "actions": [action],
+            "manual_steps": _toggle_manual_steps(action_id, enabled),
+            "provider": "local-direct",
+            "auto_run": False,
+        }
+
     open_target = _extract_open_request_target(message)
     if open_target:
         app = normalize_known_app_name(open_target)
         if app:
-            action = public_action("app.open_known", {"app": app})
+            action = _scored_action("desktop_controls", "app.open_known", {"app": app})
             assert action is not None
             return {
                 "response": f"I can open {action['label'].replace('Open ', '')} for you right away. Approve the action below if you want to launch it.",
@@ -353,11 +2872,48 @@ def _direct_desktop_response(message: str) -> dict[str, Any] | None:
                 "provider": "local-direct",
                 "auto_run": False,
             }
+        custom_tool_id = normalize_custom_tool_name(open_target)
+        if custom_tool_id:
+            action = _scored_action("desktop_controls", custom_tool_id, {})
+            assert action is not None
+            return {
+                "response": f"I can run the learned tool {action['label']} for you right away.",
+                "issue_signature": "desktop_controls",
+                "actions": [action],
+                "manual_steps": [],
+                "provider": "local-custom",
+                "auto_run": False,
+            }
+        platform = normalize_media_platform(open_target)
+        if platform:
+            action = _scored_action("desktop_controls", "media.open_platform_home", {"platform": platform})
+            assert action is not None
+            return {
+                "response": f"I can open {action['label'].replace('Open ', '')} for you right away.",
+                "issue_signature": "desktop_controls",
+                "actions": [action],
+                "manual_steps": [],
+                "provider": "local-direct",
+                "auto_run": False,
+            }
+        website_query = _extract_website_search_query(open_target)
+        if website_query:
+            action = _scored_action("desktop_controls", "web.open_website_search", {"query": website_query})
+            assert action is not None
+            return {
+                "response": f"I can open the official website results for {website_query} in your default browser right away.",
+                "issue_signature": "desktop_controls",
+                "actions": [action],
+                "manual_steps": [],
+                "provider": "local-direct",
+                "auto_run": False,
+            }
+        return _unsupported_open_response(open_target)
 
     volume_match = VOLUME_PATTERN.search(normalized)
     if volume_match:
         percent = max(0, min(100, int(volume_match.group(1))))
-        action = public_action("audio.set_volume", {"percent": percent})
+        action = _scored_action("desktop_controls", "audio.set_volume", {"percent": percent})
         assert action is not None
         return {
             "response": f"I can change the system volume to {percent}% for you. Review the action below and approve it if that is the level you want.",
@@ -371,7 +2927,7 @@ def _direct_desktop_response(message: str) -> dict[str, Any] | None:
     brightness_match = BRIGHTNESS_PATTERN.search(normalized)
     if brightness_match:
         percent = max(0, min(100, int(brightness_match.group(1))))
-        action = public_action("display.set_brightness", {"percent": percent})
+        action = _scored_action("desktop_controls", "display.set_brightness", {"percent": percent})
         assert action is not None
         return {
             "response": f"I can set the display brightness to {percent}% on supported Windows devices. Approve the action below if you want me to do it now.",
@@ -384,13 +2940,51 @@ def _direct_desktop_response(message: str) -> dict[str, Any] | None:
 
     if any(token in normalized for token in ("mute", "unmute")) and "microphone" not in normalized:
         muted = "unmute" not in normalized
-        action = public_action("audio.toggle_mute", {"muted": muted})
+        action = _scored_action("desktop_controls", "audio.toggle_mute", {"muted": muted})
         assert action is not None
         return {
             "response": "I can change the speaker mute state locally. Review the action below and approve it if this is what you want.",
             "issue_signature": "desktop_controls",
             "actions": [action],
             "manual_steps": [],
+            "provider": "local-direct",
+            "auto_run": False,
+        }
+
+    microphone_issue = MICROPHONE_PATTERN.search(normalized) and (FAILURE_PATTERN.search(normalized) or ACCESS_PATTERN.search(normalized))
+    app_self_issue = SELF_APP_PATTERN.search(normalized) and (
+        MICROPHONE_PATTERN.search(normalized)
+        or "api offline" in normalized
+        or "backend unavailable" in normalized
+        or "permission denied" in normalized
+    )
+
+    if microphone_issue or app_self_issue:
+        issue_signature = "ctrl_you_self_heal" if app_self_issue else "microphone_device"
+        actions = _rank_actions(
+            issue_signature,
+            [
+                "privacy.open_microphone_settings",
+                "privacy.enable_microphone_access",
+                "audio.open_sound_settings",
+                "driver.scan_devices",
+                "config.open_device_manager",
+                "driver.start_windows_update_scan",
+            ],
+        )
+        return {
+            "response": (
+                "I can start the Ctrl + You self-heal path for microphone access: open Windows microphone privacy settings, review the desktop-app permission, and then re-check the input device state."
+                if app_self_issue
+                else "I can start with microphone-specific fixes instead of generic repair steps: open microphone privacy settings, review the input device, and refresh the device state."
+            ),
+            "issue_signature": issue_signature,
+            "actions": actions,
+            "manual_steps": [
+                "Windows may not list Ctrl + You as its own microphone toggle. For desktop apps, use 'Let desktop apps access your microphone'.",
+                "If the mic still shows denied after that, open Sound settings and confirm the correct input device is selected.",
+                "If it still stays unavailable, run the device scan or open Device Manager next.",
+            ],
             "provider": "local-direct",
             "auto_run": False,
         }
@@ -476,22 +3070,32 @@ def _local_response(issue_signature: str) -> dict[str, Any]:
     _seed_actions(issue_signature, actions)
 
     if issue_signature == "assistant_overview":
-        response = "I am your AI-based troubleshooter and desktop assistant. Tell me what you want to fix, change, open, or play."
+        response = "I can keep chatting with you here and switch into fix mode whenever you describe a Windows problem or a desktop command."
         manual_steps = [
-            "Examples: 'wifi connected but no internet', 'camera blocked by privacy', 'set brightness to 40%', or 'play Numb on Spotify'."
+            "Examples: 'wifi connected but no internet', 'camera blocked by privacy', 'set brightness to 40%', or 'play Numb on Spotify'.",
+            "If you want the exact PowerShell, cmd, winget, or choco command for something, ask for it directly."
         ]
     elif issue_signature == "general_support":
-        response = "I need a little more detail before I suggest an action. Tell me the exact error, the app/game name, or the desktop task you want."
+        response = (
+            "I can handle normal chat here too. Ask a question naturally, and if the message turns into a Windows issue or a desktop task, "
+            "I will switch to the safest fix or action path automatically."
+        )
         manual_steps = [
-            profile["fix"],
-            "You can also use prompts like 'open notepad', 'set volume to 50%', or 'play Interstellar on Prime Video'.",
+            "You can ask follow-up questions about earlier messages in this chat, and I will use that context when the new message looks like a follow-up.",
+            "You can also use prompts like 'open notepad', 'set volume to 50%', 'what are stop words', or 'play Interstellar on Prime Video'.",
+            "If you want a manual command instead of a button, ask for the exact PowerShell, cmd, winget, or choco command.",
         ]
     else:
+        top_label = actions[0]["label"] if actions else "the top-ranked fix below"
         response = (
-            f"I am your AI-based troubleshooter. Based on what you shared, this looks closest to '{profile['language']}'. "
-            "Review the suggested safe actions below and only run the one that matches what you want to change."
+            f"This sounds closest to '{profile['language']}'. I sorted the options below by what has worked best so far, "
+            f"starting with {top_label}."
         )
-        manual_steps = [profile["fix"], "If the first safe action does not help, tell me exactly what changed or copy the full error text."]
+        manual_steps = [
+            "Priority 1: start with the first action that matches what you want to fix.",
+            f"Priority 2: {profile['fix']}",
+            "Priority 3: if it still fails, tell me exactly what changed or paste the full error text and I will go deeper.",
+        ]
 
     return {
         "response": response,
@@ -503,11 +3107,7 @@ def _local_response(issue_signature: str) -> dict[str, Any]:
     }
 
 
-def _gemini_response(message: str, issue_signature: str, context: str) -> dict[str, Any] | None:
-    client, provider, _message = _get_client()
-    if provider != "gemini" or client is None:
-        return None
-
+def _build_model_prompt(message: str, issue_signature: str, context: str) -> str:
     snapshot = _system_snapshot()
     remembered = top_actions(issue_signature, limit=5)
     remembered_summary = [
@@ -521,11 +3121,14 @@ def _gemini_response(message: str, issue_signature: str, context: str) -> dict[s
         for row in remembered
     ]
 
-    prompt = (
-        "You are Ctrl + You, a Windows desktop troubleshooter.\n"
-        "Speak like a calm support assistant. Start from the attitude: 'I am AI Based trouble shooter, how can I help you today?' but adapt it to the user's request.\n"
+    return (
+        "You are Ctrl + You, a chat-first Windows desktop assistant.\n"
+        "Carry conversation memory naturally, but answer the current user message first.\n"
+        "If the current message is general conversation, reply naturally and helpfully.\n"
+        "If the current message is a Windows error, fix request, or desktop command, switch into troubleshooter mode and prioritize the safest approved local action.\n"
         "Only recommend actions from the approved action registry below. Never invent commands, keyboard control, mouse control, or registry edits.\n"
-        "You may return parameterized actions for volume, brightness, mute, or approved app launch tasks.\n"
+        "You may return parameterized actions for approved local controls such as volume, brightness, mute, media transport, app launch tasks, website opens, and media platform actions.\n"
+        "Favor the highest-likelihood successful action first, then concise manual steps.\n"
         "Return strict JSON only. No markdown.\n"
         "Schema: {\"response\": string, \"issue_signature\": string, \"actions\": [{\"id\": string, \"params\": object}], \"manual_steps\": [string]}\n"
         f"Detected issue signature: {issue_signature}\n"
@@ -537,21 +3140,12 @@ def _gemini_response(message: str, issue_signature: str, context: str) -> dict[s
         f"User message: {message}"
     )
 
-    try:
-        response = client.models.generate_content(model=MODEL, contents=prompt)
-        raw_text = (response.text or "").strip()
-        payload = json.loads(_extract_json(raw_text))
-    except json.JSONDecodeError:
-        return None
-    except Exception as exc:
-        if genai_errors is not None and isinstance(exc, genai_errors.ClientError):
-            return None
-        return None
 
+def _parse_model_payload(payload: dict[str, Any], fallback_signature: str, provider_name: str) -> dict[str, Any]:
     response_text = str(payload.get("response", "")).strip()
-    suggested_signature = str(payload.get("issue_signature", issue_signature)).strip() or issue_signature
+    suggested_signature = str(payload.get("issue_signature", fallback_signature)).strip() or fallback_signature
     if suggested_signature not in ISSUE_PROFILES:
-        suggested_signature = issue_signature
+        suggested_signature = fallback_signature
 
     raw_actions = payload.get("actions", [])
     if not isinstance(raw_actions, list):
@@ -567,7 +3161,7 @@ def _gemini_response(message: str, issue_signature: str, context: str) -> dict[s
                 action_specs.append({"id": action_id, "params": item.get("params", {})})
 
     manual_steps = [step for step in payload.get("manual_steps", []) if isinstance(step, str)]
-    if suggested_signature in {"assistant_overview", "general_support"}:
+    if suggested_signature == "assistant_overview":
         action_specs = []
     ranked = _rank_actions(suggested_signature, action_specs or _default_actions_for_signature(suggested_signature))
     _seed_actions(suggested_signature, ranked)
@@ -577,27 +3171,239 @@ def _gemini_response(message: str, issue_signature: str, context: str) -> dict[s
         "issue_signature": suggested_signature,
         "actions": ranked,
         "manual_steps": manual_steps[:4],
-        "provider": "gemini",
+        "provider": provider_name,
         "auto_run": False,
     }
 
 
-def chat_reply(message: str, context: str = "") -> dict[str, Any]:
-    direct = _direct_desktop_response(message)
+def _openai_response(message: str, issue_signature: str, context: str) -> dict[str, Any] | None:
+    client, _message = _get_openai_client()
+    if client is None:
+        return None
+
+    try:
+        response = client.responses.create(
+            model=OPENAI_MODEL,
+            input=_build_model_prompt(message, issue_signature, context),
+            text={
+                "format": {"type": "json_object"},
+            },
+        )
+        raw_text = (getattr(response, "output_text", "") or "").strip()
+        payload = json.loads(_extract_json(raw_text))
+    except json.JSONDecodeError:
+        _remember_runtime_error("openai", "OpenAI returned invalid JSON. Falling back to the local assistant.")
+        return None
+    except Exception as exc:
+        _remember_runtime_error("openai", _friendly_provider_error("openai", exc))
+        return None
+
+    _clear_runtime_error("openai")
+    return _parse_model_payload(payload, issue_signature, "openai")
+
+
+def _gemini_response(message: str, issue_signature: str, context: str) -> dict[str, Any] | None:
+    client, _message = _get_gemini_client()
+    if client is None:
+        return None
+
+    try:
+        request_kwargs: dict[str, Any] = {
+            "model": GEMINI_MODEL,
+            "contents": _build_model_prompt(message, issue_signature, context),
+        }
+        if genai_types is not None:
+            request_kwargs["config"] = genai_types.GenerateContentConfig(
+                response_mime_type="application/json"
+            )
+        response = client.models.generate_content(**request_kwargs)
+        raw_text = (response.text or "").strip()
+        payload = json.loads(_extract_json(raw_text))
+    except json.JSONDecodeError:
+        _remember_runtime_error("gemini", "Gemini returned an invalid structured response. Falling back to the local assistant.")
+        return None
+    except Exception as exc:
+        if genai_errors is not None and isinstance(exc, genai_errors.ClientError):
+            _remember_runtime_error("gemini", _friendly_provider_error("gemini", exc))
+            return None
+        _remember_runtime_error("gemini", _friendly_provider_error("gemini", exc))
+        return None
+
+    _clear_runtime_error("gemini")
+    return _parse_model_payload(payload, issue_signature, "gemini")
+
+
+def _remote_response(message: str, issue_signature: str, context: str, provider_preference: str) -> dict[str, Any] | None:
+    provider, _status, _statuses = _resolve_provider(provider_preference)
+    if provider == "openai":
+        return _openai_response(message, issue_signature, context)
+    if provider == "gemini":
+        return _gemini_response(message, issue_signature, context)
+    return None
+
+
+def _preferred_chat_provider(provider_preference: str, issue_signature: str) -> str:
+    normalized = _normalize_provider_preference(provider_preference)
+    selected_provider, _selected_status, statuses = _resolve_provider(normalized)
+
+    if issue_signature not in {"general_support", "assistant_overview"}:
+        return selected_provider
+
+    if normalized in {"openai", "gemini"}:
+        if statuses[normalized]["available"]:
+            return normalized
+        for candidate in REMOTE_PROVIDER_ORDER:
+            if candidate != normalized and statuses[candidate]["available"]:
+                return candidate
+        return "local"
+
+    return selected_provider
+
+
+def transcribe_audio(audio_bytes: bytes, mime_type: str, provider_preference: str = "auto") -> dict[str, str]:
+    provider, status, _statuses = _resolve_provider(provider_preference)
+    if provider != "openai":
+        raise RuntimeError("Voice transcription is currently available through OpenAI in this build.")
+
+    client, message = _get_openai_client()
+    if client is None:
+        raise RuntimeError(message or "OpenAI transcription is not available.")
+
+    extension = {
+        "audio/webm": ".webm",
+        "audio/mp4": ".m4a",
+        "audio/mpeg": ".mp3",
+        "audio/wav": ".wav",
+        "audio/x-wav": ".wav",
+        "audio/ogg": ".ogg",
+    }.get(mime_type.lower(), ".webm")
+    audio_stream = io.BytesIO(audio_bytes)
+    audio_stream.name = f"voice{extension}"
+
+    try:
+        transcript = client.audio.transcriptions.create(
+            model=OPENAI_TRANSCRIBE_MODEL,
+            file=audio_stream,
+        )
+    except Exception as exc:
+        friendly_error = _friendly_provider_error("openai", exc)
+        _remember_runtime_error("openai", friendly_error)
+        raise RuntimeError(friendly_error) from exc
+
+    text = transcript if isinstance(transcript, str) else str(getattr(transcript, "text", "")).strip()
+    if not text:
+        raise RuntimeError("No speech was transcribed from the recording.")
+
+    _clear_runtime_error("openai")
+    return {
+        "provider": provider,
+        "transcript": text,
+        "model": OPENAI_TRANSCRIBE_MODEL,
+        "message": status["message"],
+    }
+
+
+def synthesize_speech(
+    text: str,
+    provider_preference: str = "auto",
+    voice_profile: str = "neutral",
+) -> dict[str, str]:
+    provider, _status, _statuses = _resolve_provider(provider_preference)
+    if provider != "openai":
+        raise RuntimeError("Voice playback generation is currently available through OpenAI in this build.")
+
+    client, message = _get_openai_client()
+    if client is None:
+        raise RuntimeError(message or "OpenAI voice generation is not available.")
+
+    preferred_voice = OPENAI_TTS_VOICE_BY_PROFILE.get(voice_profile, OPENAI_TTS_VOICE)
+    voices_to_try: list[str] = [preferred_voice]
+    if preferred_voice != OPENAI_TTS_VOICE:
+        voices_to_try.append(OPENAI_TTS_VOICE)
+
+    audio_bytes = b""
+    for voice_name in voices_to_try:
+        try:
+            response = client.audio.speech.create(
+                model=OPENAI_TTS_MODEL,
+                voice=voice_name,
+                input=text,
+                response_format="mp3",
+            )
+            audio_bytes = response.read()
+            break
+        except Exception as exc:
+            if voice_name == voices_to_try[-1]:
+                friendly_error = _friendly_provider_error("openai", exc)
+                _remember_runtime_error("openai", friendly_error)
+                raise RuntimeError(friendly_error) from exc
+
+    if not audio_bytes:
+        raise RuntimeError("No voice audio was generated.")
+
+    _clear_runtime_error("openai")
+    encoded_audio = base64.b64encode(audio_bytes).decode("ascii")
+    return {
+        "provider": provider,
+        "model": OPENAI_TTS_MODEL,
+        "audio_data": f"data:audio/mpeg;base64,{encoded_audio}",
+        "message": message,
+    }
+
+
+def chat_reply(
+    message: str,
+    context: str = "",
+    *,
+    prefer_gemini: bool = False,
+    provider_preference: str = "auto",
+) -> dict[str, Any]:
+    issue_signature = _resolve_issue_signature(message, context)
+    normalized_provider = "gemini" if prefer_gemini and provider_preference == "auto" else _normalize_provider_preference(provider_preference)
+    chat_provider = _preferred_chat_provider(normalized_provider, issue_signature)
+    prefer_remote_general_chat = chat_provider != "local" and issue_signature in {"general_support", "assistant_overview"}
+
+    embedded_command = _embedded_command_response(message, context)
+    if embedded_command is not None:
+        embedded_command = _maybe_attach_exact_command(message, embedded_command)
+        return _finalize_chat_result(message, embedded_command, allow_refresh=False)
+
+    builder = _builder_tool_response(message, chat_provider)
+    if builder is not None:
+        return _finalize_chat_result(message, builder, allow_refresh=False)
+
+    self_improvement = _self_improvement_response(message, chat_provider)
+    if self_improvement is not None:
+        return _finalize_chat_result(message, self_improvement, allow_refresh=False)
+
+    direct = _direct_desktop_response(message, allow_greeting=not prefer_remote_general_chat)
     if direct is not None:
-        _seed_actions(direct["issue_signature"], direct["actions"])
-        direct["auto_run"] = _should_auto_run(direct)
-        direct["system_summary"] = _system_snapshot(allow_refresh=False)
-        return direct
+        direct = _maybe_attach_exact_command(message, direct)
+        return _finalize_chat_result(message, direct, allow_refresh=False)
 
-    combined = " ".join(part for part in [message, context] if part).strip()
-    issue_signature = detect_issue_signature(combined)
+    diagnostic = _diagnostic_issue_response(message, issue_signature)
+    if diagnostic is not None:
+        diagnostic = _maybe_attach_exact_command(message, diagnostic)
+        return _finalize_chat_result(message, diagnostic, allow_refresh=True)
 
-    result = _gemini_response(message, issue_signature, context)
-    if result is None:
-        result = _local_response(issue_signature)
+    if chat_provider != "local":
+        result = _remote_response(message, issue_signature, context, chat_provider)
+        if result is not None:
+            result = _maybe_attach_exact_command(message, result)
+            return _finalize_chat_result(message, result, allow_refresh=True)
 
-    result["auto_run"] = _should_auto_run(result)
-    result["system_summary"] = _system_snapshot()
-    return result
+    price_query = _price_query_response(message)
+    if price_query is not None:
+        price_query = _maybe_attach_exact_command(message, price_query)
+        return _finalize_chat_result(message, price_query, allow_refresh=False)
+
+    local_chat = _local_general_chat_response(message, context)
+    if local_chat is not None:
+        local_chat = _maybe_attach_exact_command(message, local_chat)
+        return _finalize_chat_result(message, local_chat, allow_refresh=False)
+
+    result = _local_response(issue_signature)
+    result = _maybe_attach_exact_command(message, result)
+
+    return _finalize_chat_result(message, result, allow_refresh=True)
 

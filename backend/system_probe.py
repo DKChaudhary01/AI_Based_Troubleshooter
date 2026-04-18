@@ -6,11 +6,26 @@ import os
 import platform
 import shutil
 import subprocess
+import sys
 import time
-from pathlib import Path
 from typing import Any
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
+from runtime_paths import executable_dir, source_dir
+
+PROJECT_ROOT = executable_dir().parent if getattr(sys, "frozen", False) else source_dir().parent
+CPU_CACHE_TTL_SECONDS = 5.0
+_CPU_SNAPSHOT_CACHE: dict[str, Any] = {"captured_at": 0.0, "value": None}
+RUNTIME_CHECKS: list[dict[str, Any]] = [
+    {"key": "nodejs", "name": "Node.js", "command": ["node", "--version"]},
+    {"key": "python", "name": "Python", "command": ["python", "--version"]},
+    {"key": "rust", "name": "Rust", "command": ["rustc", "--version"]},
+    {"key": "java", "name": "Java", "command": ["java", "--version"]},
+    {"key": "go", "name": "Go", "command": ["go", "version"]},
+    {"key": "docker", "name": "Docker", "command": ["docker", "--version"]},
+    {"key": "git", "name": "Git", "command": ["git", "--version"]},
+    {"key": "ruby", "name": "Ruby", "command": ["ruby", "--version"]},
+]
+INSTALLABLE_RUNTIME_KEYS = {"nodejs", "python", "rust", "java", "go", "docker", "git", "ruby"}
 
 
 def format_uptime(total_seconds: float) -> str:
@@ -38,7 +53,7 @@ def clamp_percent(value: float) -> int:
     return max(0, min(100, int(round(value))))
 
 
-def run_command(command: list[str], timeout: float = 2.0) -> str:
+def run_command(command: list[str], timeout: float = 2.0, *, first_line: bool = True) -> str:
     try:
         completed = subprocess.run(
             command,
@@ -52,7 +67,52 @@ def run_command(command: list[str], timeout: float = 2.0) -> str:
         return ""
 
     output = (completed.stdout or completed.stderr).strip()
-    return output.splitlines()[0].strip() if output else ""
+    if not output:
+        return ""
+    if first_line:
+        return output.splitlines()[0].strip()
+    return output
+
+
+def _probe_windows_cpu_snapshot() -> dict[str, Any] | None:
+    cached_value = _CPU_SNAPSHOT_CACHE.get("value")
+    cached_at = float(_CPU_SNAPSHOT_CACHE.get("captured_at") or 0.0)
+    if cached_value and (time.monotonic() - cached_at) < CPU_CACHE_TTL_SECONDS:
+        return dict(cached_value)
+
+    script = r"""$cpu = Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue
+if (-not $cpu) { exit 0 }
+$first = $cpu | Select-Object -First 1
+[PSCustomObject]@{
+  model = $first.Name
+  cores = [int](($cpu | Measure-Object -Property NumberOfCores -Sum).Sum)
+  threads = [int](($cpu | Measure-Object -Property NumberOfLogicalProcessors -Sum).Sum)
+  max_clock = [int]$first.MaxClockSpeed
+  load = [int][math]::Round((($cpu | Measure-Object -Property LoadPercentage -Average).Average))
+} | ConvertTo-Json -Compress"""
+    output = run_command(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
+        timeout=6.0,
+        first_line=False,
+    )
+    if not output:
+        return None
+
+    try:
+        parsed = json.loads(output)
+    except json.JSONDecodeError:
+        return None
+
+    snapshot = {
+        "model": str(parsed.get("model") or "").strip(),
+        "cores": int(parsed.get("cores") or 0),
+        "threads": int(parsed.get("threads") or 0),
+        "max_clock": int(parsed.get("max_clock") or 0),
+        "usage_percent": clamp_percent(float(parsed.get("load") or 0)),
+    }
+    _CPU_SNAPSHOT_CACHE["captured_at"] = time.monotonic()
+    _CPU_SNAPSHOT_CACHE["value"] = dict(snapshot)
+    return snapshot
 
 
 def probe_memory_snapshot() -> dict[str, Any]:
@@ -94,18 +154,10 @@ def probe_memory_snapshot() -> dict[str, Any]:
 
 def probe_cpu_usage_percent() -> int:
     if os.name == "nt":
-        output = run_command(
-            [
-                "powershell",
-                "-NoProfile",
-                "-Command",
-                "(Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average",
-            ]
-        )
-        try:
-            return clamp_percent(float(output))
-        except ValueError:
-            return 0
+        snapshot = _probe_windows_cpu_snapshot()
+        if snapshot is not None:
+            return int(snapshot.get("usage_percent") or 0)
+        return 0
 
     try:
         load_avg = os.getloadavg()[0]
@@ -122,47 +174,16 @@ def probe_cpu_details() -> dict[str, Any]:
     freq = "Unknown"
 
     if os.name == "nt":
-        cpu_name = run_command(
-            [
-                "powershell",
-                "-NoProfile",
-                "-Command",
-                "(Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name)",
-            ]
-        )
-        core_count = run_command(
-            [
-                "powershell",
-                "-NoProfile",
-                "-Command",
-                "(Get-CimInstance Win32_Processor | Measure-Object -Property NumberOfCores -Sum).Sum",
-            ]
-        )
-        thread_count = run_command(
-            [
-                "powershell",
-                "-NoProfile",
-                "-Command",
-                "(Get-CimInstance Win32_Processor | Measure-Object -Property NumberOfLogicalProcessors -Sum).Sum",
-            ]
-        )
-        max_clock = run_command(
-            [
-                "powershell",
-                "-NoProfile",
-                "-Command",
-                "(Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty MaxClockSpeed)",
-            ]
-        )
-
-        if cpu_name:
-            model = cpu_name
-        if core_count.isdigit():
-            cores = int(core_count)
-        if thread_count.isdigit():
-            threads = int(thread_count)
-        if max_clock.isdigit():
-            freq = f"{int(max_clock) / 1000:.2f} GHz"
+        snapshot = _probe_windows_cpu_snapshot()
+        if snapshot is not None:
+            if snapshot.get("model"):
+                model = str(snapshot["model"])
+            if int(snapshot.get("cores") or 0) > 0:
+                cores = int(snapshot["cores"])
+            if int(snapshot.get("threads") or 0) > 0:
+                threads = int(snapshot["threads"])
+            if int(snapshot.get("max_clock") or 0) > 0:
+                freq = f"{int(snapshot['max_clock']) / 1000:.2f} GHz"
 
     return {
         "model": model,
@@ -174,27 +195,38 @@ def probe_cpu_details() -> dict[str, Any]:
 
 
 def probe_runtime_versions() -> list[dict[str, str]]:
-    checks = [
-        ("Node.js", ["node", "--version"]),
-        ("Python", ["python", "--version"]),
-        ("Rust", ["rustc", "--version"]),
-        ("Java", ["java", "--version"]),
-        ("Go", ["go", "version"]),
-        ("Docker", ["docker", "--version"]),
-        ("Git", ["git", "--version"]),
-        ("Ruby", ["ruby", "--version"]),
-    ]
     runtime_info: list[dict[str, str]] = []
-    for name, command in checks:
+    for runtime in RUNTIME_CHECKS:
+        key = str(runtime["key"])
+        name = str(runtime["name"])
+        command = list(runtime["command"])
         binary = command[0]
         if name == "Python":
-            runtime_info.append({"name": name, "version": platform.python_version(), "status": "ok"})
+            runtime_info.append({
+                "key": key,
+                "name": name,
+                "version": platform.python_version(),
+                "status": "ok",
+                "install_key": key if key in INSTALLABLE_RUNTIME_KEYS else "",
+            })
             continue
         if not shutil.which(binary):
-            runtime_info.append({"name": name, "version": "not found", "status": "missing"})
+            runtime_info.append({
+                "key": key,
+                "name": name,
+                "version": "not found",
+                "status": "missing",
+                "install_key": key if key in INSTALLABLE_RUNTIME_KEYS else "",
+            })
             continue
         version = run_command(command)
-        runtime_info.append({"name": name, "version": version or "unknown", "status": "ok" if version else "missing"})
+        runtime_info.append({
+            "key": key,
+            "name": name,
+            "version": version or "unknown",
+            "status": "ok" if version else "missing",
+            "install_key": key if key in INSTALLABLE_RUNTIME_KEYS else "",
+        })
     return runtime_info
 
 
@@ -245,31 +277,42 @@ def collect_environment_rows() -> list[dict[str, str]]:
     return rows
 
 
-def build_system_info(service_start_monotonic: float) -> dict[str, Any]:
-    memory_snapshot = probe_memory_snapshot()
-    cpu_details = probe_cpu_details()
+def build_os_info(service_start_monotonic: float) -> dict[str, Any]:
     uptime_seconds = time.monotonic() - service_start_monotonic
-
     return {
-        "os": {
-            "name": f"{platform.system()} {platform.release()}",
-            "kernel": platform.version()[:80],
-            "arch": platform.machine(),
-            "uptime": format_uptime(uptime_seconds),
-        },
-        "cpu": {
-            "model": cpu_details["model"],
-            "cores": cpu_details["cores"],
-            "threads": cpu_details["threads"],
-            "freq": cpu_details["freq"],
-            "usage_percent": cpu_details["usage_percent"],
-        },
-        "memory": {
-            "total": bytes_to_human(memory_snapshot["total"]),
-            "used": bytes_to_human(memory_snapshot["used"]),
-            "free": bytes_to_human(memory_snapshot["free"]),
-            "percent": memory_snapshot["percent"],
-        },
+        "name": f"{platform.system()} {platform.release()}",
+        "kernel": platform.version()[:80],
+        "arch": platform.machine(),
+        "uptime": format_uptime(uptime_seconds),
+    }
+
+
+def build_memory_info() -> dict[str, Any]:
+    memory_snapshot = probe_memory_snapshot()
+    return {
+        "total": bytes_to_human(memory_snapshot["total"]),
+        "used": bytes_to_human(memory_snapshot["used"]),
+        "free": bytes_to_human(memory_snapshot["free"]),
+        "percent": memory_snapshot["percent"],
+    }
+
+
+def build_cpu_info() -> dict[str, Any]:
+    cpu_details = probe_cpu_details()
+    return {
+        "model": cpu_details["model"],
+        "cores": cpu_details["cores"],
+        "threads": cpu_details["threads"],
+        "freq": cpu_details["freq"],
+        "usage_percent": cpu_details["usage_percent"],
+    }
+
+
+def build_system_info(service_start_monotonic: float) -> dict[str, Any]:
+    return {
+        "os": build_os_info(service_start_monotonic),
+        "cpu": build_cpu_info(),
+        "memory": build_memory_info(),
         "runtime": probe_runtime_versions(),
         "npm_packages": load_package_versions(),
         "env": collect_environment_rows(),

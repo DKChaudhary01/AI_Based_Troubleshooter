@@ -2,7 +2,7 @@
   "$schema": "../node_modules/@tauri-apps/cli/schema.json",
   "build": {
     "beforeDevCommand": "node scripts/dev.mjs",
-    "beforeBuildCommand": "cd frontend && npm run build",
+    "beforeBuildCommand": "python scripts/build_release_assets.py",
     "devPath": "http://localhost:1420",
     "distDir": "../frontend/dist"
   },
@@ -30,7 +30,7 @@
         "providerShortName": null,
         "signingIdentity": null
       },
-      "resources": [],
+      "resources": ["../backend-dist/ctrl-you-backend.exe"],
       "shortDescription": "AI Troubleshooter",
       "targets": "all",
       "windows": {

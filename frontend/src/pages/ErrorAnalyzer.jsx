@@ -1,24 +1,98 @@
-import React, { useState } from 'react'
-import { Search, Loader2, Copy, CheckCheck, ChevronRight, Terminal, ImagePlus, Trash2, ExternalLink } from 'lucide-react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Search, Loader2, Copy, CheckCheck, ChevronRight, Terminal, ImagePlus, Trash2, ExternalLink, FolderOpen, Wrench, Play } from 'lucide-react'
+import { useLocation, useNavigate } from 'react-router-dom'
 import SeverityBadge from '../components/SeverityBadge'
-import { analyzeError, analyzeErrorImage } from '../utils/api'
+import { analyzeError, analyzeErrorImage, resolveExecutablePathFromHints } from '../utils/api'
 import { useApp } from '../utils/AppContext'
 
-function buildLocalFallback(errorText, language, source = 'text') {
+function isPackagedDesktopApp() {
+  return typeof window !== 'undefined' && ('__TAURI__' in window || '__TAURI_INTERNALS__' in window || '__TAURI_IPC__' in window)
+}
+
+async function getTauriDialogApi() {
+  return import('@tauri-apps/api/dialog')
+}
+
+function looksLikeBackendStartupIssue(message) {
+  const text = String(message || '').toLowerCase()
+  return (
+    text.includes('backend unavailable') ||
+    text.includes('backend is starting') ||
+    text.includes('backend could not be reached') ||
+    text.includes('wait a few seconds') ||
+    text.includes('unable to connect') ||
+    text.includes('remote server') ||
+    text.includes('failed to fetch') ||
+    text.includes('networkerror')
+  )
+}
+
+function sanitizeFailureReason(message) {
+  const text = String(message || '').trim()
+  if (!text) return ''
+  if (/^local assistant ready\.?$/i.test(text)) return ''
+  return text
+}
+
+function buildLocalFallback(errorText, language, source = 'text', failureReason = '') {
+  const reason = sanitizeFailureReason(failureReason)
+  const backendIssue = looksLikeBackendStartupIssue(reason)
+  const providerIssue = /gemini|openai|image analysis|api key|quota|transient|provider/i.test(reason)
+
+  let explanation = 'The analyzer could not complete this request, so this is a local fallback result instead of a persisted server analysis.'
+  let fix = 'Retry the analysis in a moment, or paste the visible error text manually to get an immediate diagnosis.'
+  let causes = ['Transient backend failure', 'Provider request failure', 'Screenshot extraction did not complete']
+
+  if (backendIssue) {
+    explanation = 'The analyzer could not reach the local backend in time, so this is a local fallback result instead of a persisted server analysis.'
+    fix = 'Wait a few seconds for the bundled backend to finish starting, then retry the analysis. If this keeps happening, relaunch the desktop app so the packaged backend can restart cleanly.'
+    causes = ['Packaged backend still starting', 'Bundled backend failed to launch', 'API port not reachable']
+  } else if (providerIssue) {
+    explanation = 'The screenshot reached the backend, but the configured image-reading provider could not extract text from it right now.'
+    fix = 'Retry after fixing the configured model provider, or paste the visible error text manually to analyze it without screenshot OCR.'
+    causes = ['Model provider unavailable', 'Expired or invalid API key', 'Screenshot OCR request failed']
+  }
+
+  if (reason) {
+    explanation = `${explanation} ${reason}`.trim()
+  }
+
   return {
     id: -Date.now(),
     timestamp: new Date().toISOString(),
     errorMessage: errorText,
     language: language || 'Windows',
     severity: 'info',
-    explanation: 'The backend is unavailable, so this is a local fallback result instead of a persisted server analysis.',
-    fix: 'Start the backend and retry the analysis to store a full diagnosis. The assistant panel can still guide you locally when the API returns.',
-    causes: ['Backend not running', 'API port not reachable', 'Dependency startup failure'],
+    explanation,
+    fix,
+    causes,
     confidence: 20,
     resources: [],
     source,
     extractedText: source === 'image' ? errorText : '',
   }
+}
+
+function delay(ms) {
+  return new Promise((resolve) => window.setTimeout(resolve, ms))
+}
+
+async function runAnalysisWithRetry(task, { attempts = 1 } = {}) {
+  let lastError = null
+
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      return await task()
+    } catch (error) {
+      lastError = error
+      if (attempt >= attempts || !looksLikeBackendStartupIssue(error?.message)) {
+        throw error
+      }
+      await delay(Math.min(900 * attempt, 2000))
+    }
+  }
+
+  throw lastError || new Error('Analysis did not complete.')
 }
 
 function readFileAsDataUrl(file) {
@@ -30,21 +104,105 @@ function readFileAsDataUrl(file) {
   })
 }
 
+function normalizeShortcutContext(capture = {}) {
+  return {
+    note: String(capture.note || '').trim(),
+    windowTitle: String(capture.windowTitle || capture.name || '').trim(),
+    processId: capture.processId ?? null,
+    processName: String(capture.processName || '').trim(),
+    processPath: String(capture.processPath || '').trim(),
+    processPathSource: String(capture.processPathSource || '').trim(),
+    workingSetMb: Number.isFinite(Number(capture.workingSetMb)) ? Number(capture.workingSetMb) : null,
+  }
+}
+
+function buildAnalyzerContext({ shortcutContext = null, selectedExecutablePath = '', typedNote = '' } = {}) {
+  const parts = []
+  const note = String(typedNote || '').trim()
+  const exePath = String(selectedExecutablePath || '').trim()
+
+  if (shortcutContext?.windowTitle) {
+    parts.push(`Window title: ${shortcutContext.windowTitle}`)
+  }
+  if (shortcutContext?.processName) {
+    const pidSuffix = shortcutContext.processId ? ` (PID ${shortcutContext.processId})` : ''
+    parts.push(`Process: ${shortcutContext.processName}${pidSuffix}`)
+  }
+  if (shortcutContext?.processPath) {
+    parts.push(`Executable path: ${shortcutContext.processPath}`)
+  } else if (exePath) {
+    parts.push(`Executable path: ${exePath}`)
+  }
+  if (shortcutContext?.processPathSource) {
+    parts.push(`Path source: ${shortcutContext.processPathSource}`)
+  }
+  if (shortcutContext?.workingSetMb) {
+    parts.push(`Working set: ${shortcutContext.workingSetMb} MB`)
+  }
+  if (note) {
+    parts.push(`User note: ${note}`)
+  }
+
+  return parts.join('\n')
+}
+
+function extractExecutablePath(text = '') {
+  const match = String(text || '').match(/[A-Za-z]:\\[^\r\n"]+?\.exe/gi)
+  if (!match || match.length === 0) return ''
+  return String(match[0] || '').trim()
+}
+
 const EXAMPLE_ERRORS = [
   'The code execution cannot proceed because VCRUNTIME140.dll was not found.',
   "'java' is not recognized as an internal or external command",
   'Wi-Fi connected but no internet access',
   'This app cannot access your camera',
 ]
+const DLL_REPAIR_PATTERN = /\b(?:\.dll|entry point|dynamic link library|mss32|miles sound)\b/i
+const ANALYSIS_STAGES = [
+  'Reading the visible text and window context',
+  'Matching the closest issue profile',
+  'Ranking the safest fixes and resources',
+  'Preparing the guided path and history entry',
+]
 
 export default function ErrorAnalyzer() {
+  const location = useLocation()
+  const navigate = useNavigate()
   const { prependHistoryEntry, showNotification, setCurrentAnalysis } = useApp()
   const [errorText, setErrorText] = useState('')
   const [language, setLanguage] = useState('')
   const [result, setResult] = useState(null)
   const [loading, setLoading] = useState(false)
+  const [analysisStage, setAnalysisStage] = useState(0)
   const [copied, setCopied] = useState(false)
   const [pastedImage, setPastedImage] = useState(null)
+  const [shortcutContext, setShortcutContext] = useState(null)
+  const [selectedExecutablePath, setSelectedExecutablePath] = useState('')
+  const consumedShortcutRef = useRef(null)
+  const shortcutHelpText = isPackagedDesktopApp()
+    ? 'Shortcut help: `Ctrl+1..7` switches workspace tabs, and `Ctrl+U` captures the active window straight into Analyzer.'
+    : 'Shortcut help: `Ctrl+1..7` switches workspace tabs, and `Ctrl+U` captures a selected window or screen straight into Analyzer.'
+  const resultTargetExecutablePath = String(result?.targetExecutablePath || selectedExecutablePath || '').trim()
+  const resultLooksLikeDllRepair = useMemo(() => {
+    const haystack = `${result?.errorMessage || ''}\n${result?.explanation || ''}\n${result?.fix || ''}`
+    return DLL_REPAIR_PATTERN.test(haystack)
+  }, [result])
+
+  useEffect(() => {
+    if (!loading) {
+      setAnalysisStage(0)
+      return undefined
+    }
+
+    const timers = ANALYSIS_STAGES.map((_, index) => window.setTimeout(() => {
+      setAnalysisStage(index)
+    }, 420 * index))
+
+    return () => {
+      timers.forEach((timerId) => window.clearTimeout(timerId))
+    }
+  }, [loading])
 
   async function handlePaste(event) {
     const items = Array.from(event.clipboardData?.items || [])
@@ -70,34 +228,202 @@ export default function ErrorAnalyzer() {
 
   function clearPastedImage() {
     setPastedImage(null)
+    setShortcutContext(null)
   }
 
-  async function handleAnalyze() {
-    const trimmedText = errorText.trim()
-    if (!trimmedText && !pastedImage) return
+  async function chooseExecutable() {
+    if (!isPackagedDesktopApp()) {
+      showNotification('Executable selection is available in the packaged desktop app.', 'error')
+      return
+    }
+
+    try {
+      const { open } = await getTauriDialogApi()
+      const selected = await open({
+        multiple: false,
+        directory: false,
+        filters: [{ name: 'Programs', extensions: ['exe'] }],
+      })
+
+      if (typeof selected === 'string' && selected.trim()) {
+        setSelectedExecutablePath(selected.trim())
+        showNotification('Executable path selected for analyzer context.')
+      }
+    } catch (error) {
+      showNotification(error.message || 'Could not open the executable picker.', 'error')
+    }
+  }
+
+  const tryResolveExecutablePath = useCallback(async (contextCandidate = null) => {
+    const context = contextCandidate || shortcutContext
+    const existingPath = String(context?.processPath || selectedExecutablePath || '').trim()
+    if (existingPath) {
+      return {
+        path: existingPath,
+        source: String(context?.processPathSource || '').trim(),
+      }
+    }
+
+    const processName = String(context?.processName || '').trim()
+    const windowTitle = String(context?.windowTitle || '').trim()
+    const note = String(context?.note || '').trim()
+    if (!isPackagedDesktopApp() || (!processName && !windowTitle && !note)) {
+      return { path: '', source: '' }
+    }
+
+    try {
+      const resolved = await resolveExecutablePathFromHints({ processName, windowTitle, note })
+      const nextPath = String(resolved?.path || '').trim()
+      if (!nextPath) {
+        return { path: '', source: '' }
+      }
+
+      const nextSource = String(resolved?.source || '').trim()
+      setSelectedExecutablePath(nextPath)
+      setShortcutContext((prev) => {
+        const base = prev || context || {}
+        return {
+          ...base,
+          processPath: nextPath,
+          processPathSource: nextSource || base.processPathSource || 'resolver',
+        }
+      })
+      return { path: nextPath, source: nextSource }
+    } catch {
+      return { path: '', source: '' }
+    }
+  }, [selectedExecutablePath, shortcutContext])
+
+  const analyzeIssue = useCallback(async ({ text = '', image = null, selectedLanguage = '', fromShortcut = false, contextOverride = null, executablePathOverride = '' } = {}) => {
+    const trimmedText = text.trim()
+    if (!trimmedText && !image) return
 
     setLoading(true)
     setResult(null)
 
     try {
-      const data = pastedImage
-        ? await analyzeErrorImage(pastedImage.dataUrl, language, trimmedText)
-        : await analyzeError(trimmedText, language)
+      const attempts = fromShortcut ? 6 : image ? 4 : 2
+      const analysisContext = image
+        ? buildAnalyzerContext({
+          shortcutContext: contextOverride || shortcutContext,
+          selectedExecutablePath: executablePathOverride || selectedExecutablePath,
+          typedNote: trimmedText,
+        })
+        : ''
+      const data = await runAnalysisWithRetry(
+        () => (
+          image
+            ? analyzeErrorImage(image.dataUrl, selectedLanguage, analysisContext)
+            : analyzeError(trimmedText, selectedLanguage)
+        ),
+        { attempts },
+      )
 
-      setResult(data)
-      prependHistoryEntry(data)
-      setCurrentAnalysis(data)
-      showNotification(pastedImage ? 'Screenshot analyzed and saved to backend.' : 'Issue analysis saved to backend.')
+      const inferredExecutablePath = extractExecutablePath(`${data?.extractedText || ''}\n${data?.errorMessage || ''}`)
+      let resolvedExecutablePath = String(executablePathOverride || selectedExecutablePath || inferredExecutablePath || '').trim()
+      if (!resolvedExecutablePath) {
+        const resolvedByHint = await tryResolveExecutablePath(contextOverride || shortcutContext)
+        resolvedExecutablePath = String(resolvedByHint.path || '').trim()
+      }
+      if (!selectedExecutablePath && inferredExecutablePath) {
+        setSelectedExecutablePath(inferredExecutablePath)
+      }
+
+      const enrichedData = {
+        ...data,
+        targetExecutablePath: resolvedExecutablePath || data.targetExecutablePath || '',
+        shortcutContext: contextOverride || shortcutContext || null,
+      }
+
+      setResult(enrichedData)
+      prependHistoryEntry(enrichedData)
+      setCurrentAnalysis(enrichedData)
+      const shouldAutoStartDllGuidedFix = Boolean(
+        fromShortcut
+        && image
+        && isPackagedDesktopApp()
+        && enrichedData.targetExecutablePath
+        && DLL_REPAIR_PATTERN.test(`${enrichedData.errorMessage || ''}\n${enrichedData.explanation || ''}\n${enrichedData.fix || ''}`)
+      )
+
+      if (shouldAutoStartDllGuidedFix) {
+        showNotification('Shortcut capture matched a DLL issue. Guided Fix is now running the full automatic DLL repair flow.')
+        navigate('/autofix', {
+          state: {
+            autoRun: true,
+            preferredFixMode: 'instant_dll',
+          },
+        })
+        return
+      }
+
+      showNotification(image ? 'Screenshot analyzed and saved to backend.' : 'Issue analysis saved to backend.')
     } catch (error) {
       const fallbackText = trimmedText || 'Pasted screenshot could not be analyzed.'
-      const fallback = buildLocalFallback(fallbackText, language, pastedImage ? 'image' : 'text')
-      setResult(fallback)
-      prependHistoryEntry(fallback)
-      setCurrentAnalysis(fallback)
-      showNotification(error.message || 'Backend unavailable. Showing local fallback.', 'error')
+      const friendlyReason = sanitizeFailureReason(error.message || '')
+      const fallback = buildLocalFallback(fallbackText, selectedLanguage, image ? 'image' : 'text', friendlyReason)
+      const enrichedFallback = {
+        ...fallback,
+        targetExecutablePath: String(executablePathOverride || selectedExecutablePath || '').trim(),
+        shortcutContext: contextOverride || shortcutContext || null,
+      }
+      setResult(enrichedFallback)
+      prependHistoryEntry(enrichedFallback)
+      setCurrentAnalysis(enrichedFallback)
+      showNotification(friendlyReason || 'Backend unavailable. Showing local fallback.', 'error')
     } finally {
       setLoading(false)
     }
+  }, [navigate, prependHistoryEntry, selectedExecutablePath, setCurrentAnalysis, shortcutContext, showNotification, tryResolveExecutablePath])
+
+  useEffect(() => {
+    const shortcutCapture = location.state?.shortcutCapture
+    if (!shortcutCapture?.dataUrl) return
+    const captureToken = shortcutCapture.requestedAt || shortcutCapture.dataUrl
+    if (consumedShortcutRef.current === captureToken) return
+    consumedShortcutRef.current = captureToken
+
+    const importedImage = {
+      dataUrl: shortcutCapture.dataUrl,
+      name: shortcutCapture.name || 'Shortcut screenshot',
+      mimeType: shortcutCapture.mimeType || 'image/png',
+    }
+      const importedContext = normalizeShortcutContext(shortcutCapture)
+
+      setPastedImage(importedImage)
+      setShortcutContext(importedContext)
+      if (importedContext.processPath) {
+        setSelectedExecutablePath(importedContext.processPath)
+      }
+      showNotification('Shortcut screenshot imported. Analyzer is running now.')
+      navigate(location.pathname, { replace: true, state: null })
+      void (async () => {
+        let executablePathOverride = importedContext.processPath
+        let contextForAnalysis = importedContext
+        if (!executablePathOverride) {
+          const resolved = await tryResolveExecutablePath(importedContext)
+          if (resolved.path) {
+            executablePathOverride = resolved.path
+            contextForAnalysis = {
+              ...importedContext,
+              processPath: resolved.path,
+              processPathSource: resolved.source || importedContext.processPathSource || 'resolver',
+            }
+          }
+        }
+        await analyzeIssue({
+          text: errorText,
+          image: importedImage,
+          selectedLanguage: language,
+          fromShortcut: true,
+          contextOverride: contextForAnalysis,
+          executablePathOverride,
+        })
+      })()
+    }, [analyzeIssue, errorText, language, location.pathname, location.state, navigate, showNotification, tryResolveExecutablePath])
+
+  async function handleAnalyze() {
+    await analyzeIssue({ text: errorText, image: pastedImage, selectedLanguage: language })
   }
 
   function copyFix() {
@@ -106,6 +432,24 @@ export default function ErrorAnalyzer() {
     setCopied(true)
     showNotification('Guidance copied to clipboard!')
     window.setTimeout(() => setCopied(false), 2000)
+  }
+
+  function sendToGuidedFix(preferredFixMode = 'plan') {
+    if (!result) return
+
+    const nextAnalysis = {
+      ...result,
+      targetExecutablePath: resultTargetExecutablePath,
+      preferredFixMode,
+    }
+
+    setCurrentAnalysis(nextAnalysis)
+    navigate('/autofix', {
+      state: {
+        autoRun: true,
+        preferredFixMode,
+      },
+    })
   }
 
   const severityColor = {
@@ -124,6 +468,9 @@ export default function ErrorAnalyzer() {
           <Terminal size={14} className="text-[#00F5D4]" />
           <span className="text-sm font-display font-semibold text-[#E8ECF4]">Describe the Windows Issue</span>
         </div>
+        <div className="text-[10px] font-mono text-[#4A5568]">
+          {shortcutHelpText}
+        </div>
 
         <div className="flex gap-2 flex-wrap">
           {['Auto', 'Windows', 'Installer', 'Network', 'Performance', 'Drivers', 'Privacy'].map((lang) => (
@@ -138,13 +485,27 @@ export default function ErrorAnalyzer() {
               {lang}
             </button>
           ))}
+          <button
+            onClick={chooseExecutable}
+            className="text-[10px] font-mono px-2.5 py-1 rounded border border-[#1E2433] text-[#8892A4] hover:border-[#00F5D4]/30 hover:text-[#00F5D4] transition-colors inline-flex items-center gap-1.5"
+          >
+            <FolderOpen size={11} />
+            Select EXE
+          </button>
         </div>
+
+        {selectedExecutablePath && (
+          <div className="rounded-lg border border-[#1E2433] bg-[#0A0C10] px-3 py-2">
+            <div className="text-[10px] font-mono text-[#4A5568] mb-1">TARGET EXECUTABLE</div>
+            <div className="text-[11px] font-mono text-[#E8ECF4] break-all">{selectedExecutablePath}</div>
+          </div>
+        )}
 
         <textarea
           value={errorText}
           onChange={(event) => setErrorText(event.target.value)}
           onPaste={handlePaste}
-          placeholder="Paste the error text here, or press Ctrl+V with a screenshot copied to your clipboard..."
+          placeholder="Paste the error text here, or add a short note for the screenshot / selected EXE..."
           rows={6}
           className="w-full bg-[#0A0C10] border border-[#1E2433] rounded-lg px-4 py-3 text-xs font-mono text-[#E8ECF4] placeholder-[#4A5568] outline-none focus:border-[#00F5D4]/40 resize-none transition-colors leading-relaxed"
         />
@@ -170,6 +531,37 @@ export default function ErrorAnalyzer() {
             <div className="text-[10px] font-mono text-[#8892A4]">
               Ctrl+V support is active here. You can keep a short typed note above too, and the backend will combine it with the screenshot analysis.
             </div>
+            {shortcutContext && (
+              <div className="rounded-lg border border-[#1E2433] bg-[#05070A] p-3 space-y-2">
+                <div className="text-[10px] font-mono text-[#4A5568] tracking-widest">WINDOW CONTEXT</div>
+                {shortcutContext.windowTitle && (
+                  <div className="text-[11px] font-mono text-[#E8ECF4] break-words">
+                    <span className="text-[#4A5568]">Title:</span> {shortcutContext.windowTitle}
+                  </div>
+                )}
+                {shortcutContext.processName && (
+                  <div className="text-[11px] font-mono text-[#E8ECF4] break-words">
+                    <span className="text-[#4A5568]">Process:</span> {shortcutContext.processName}
+                    {shortcutContext.processId ? ` (PID ${shortcutContext.processId})` : ''}
+                  </div>
+                )}
+                {shortcutContext.processPath && (
+                  <div className="text-[11px] font-mono text-[#E8ECF4] break-all">
+                    <span className="text-[#4A5568]">Path:</span> {shortcutContext.processPath}
+                  </div>
+                )}
+                {shortcutContext.processPathSource && (
+                  <div className="text-[11px] font-mono text-[#E8ECF4] break-words">
+                    <span className="text-[#4A5568]">Path source:</span> {shortcutContext.processPathSource}
+                  </div>
+                )}
+                {shortcutContext.workingSetMb && (
+                  <div className="text-[11px] font-mono text-[#E8ECF4] break-words">
+                    <span className="text-[#4A5568]">Memory:</span> {shortcutContext.workingSetMb} MB working set
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
 
@@ -198,6 +590,35 @@ export default function ErrorAnalyzer() {
             : <><Search size={14} /> Analyze Issue</>
           }
         </button>
+
+        {loading && (
+          <div className="rounded-lg border border-[#1E2433] bg-[#0A0C10] p-4 space-y-3 animate-slide-up">
+            <div className="flex items-center gap-2 text-[10px] font-mono text-[#00F5D4]">
+              <Loader2 size={12} className="animate-spin" />
+              ANALYSIS IN PROGRESS
+            </div>
+            <div className="grid gap-2">
+              {ANALYSIS_STAGES.map((label, index) => {
+                const active = index === analysisStage
+                const completed = index < analysisStage
+                return (
+                  <div
+                    key={label}
+                    className={`rounded-lg border px-3 py-2 text-[11px] transition-colors ${
+                      completed
+                        ? 'border-[#06D6A0]/25 bg-[#06D6A0]/8 text-[#9BF1D0]'
+                        : active
+                          ? 'border-[#00F5D4]/25 bg-[#00F5D4]/8 text-[#B7FFF5]'
+                          : 'border-[#1E2433] bg-[#0D1118] text-[#4A5568]'
+                    }`}
+                  >
+                    {completed ? 'Done' : active ? 'Working' : 'Queued'} | {label}
+                  </div>
+                )
+              })}
+            </div>
+          </div>
+        )}
       </div>
 
       {result && (
@@ -281,6 +702,71 @@ export default function ErrorAnalyzer() {
             <pre className="text-xs font-mono text-[#06D6A0] bg-[#0A0C10] rounded-lg p-4 overflow-x-auto leading-relaxed whitespace-pre-wrap border border-[#1E2433]">
               {result.fix}
             </pre>
+          </div>
+
+          <div className="card p-4 space-y-3">
+            <div className="text-[10px] font-mono text-[#4A5568] tracking-widest">CHOOSE A FIX PATH</div>
+            <div className="grid gap-3 md:grid-cols-2">
+              <button
+                onClick={() => sendToGuidedFix('plan')}
+                className="group text-left rounded-xl border border-[#1E2433] bg-[#0A0C10] px-4 py-4 transition-all hover:border-[#06D6A0]/35 hover:bg-[#0D131A] cursor-pointer"
+              >
+                <div className="flex items-center gap-2 text-sm font-display font-semibold text-[#E8ECF4]">
+                  <Wrench size={15} className="text-[#06D6A0]" />
+                  Best Guided Fix
+                </div>
+                <div className="mt-2 text-xs text-[#AAB4C5] leading-relaxed">
+                  Open Guided Fix, sort the safest matching steps first, and start applying the auto-runnable path step by step.
+                </div>
+                <div className="mt-3 text-[10px] font-mono text-[#4A5568] group-hover:text-[#06D6A0] transition-colors">
+                  Click to send this diagnosis into Guided Fix
+                </div>
+              </button>
+
+              {resultLooksLikeDllRepair && (
+                <button
+                  onClick={() => sendToGuidedFix('local_dll')}
+                  className="group text-left rounded-xl border border-[#1E2433] bg-[#0A0C10] px-4 py-4 transition-all hover:border-[#4F8CFF]/35 hover:bg-[#0D131A] cursor-pointer"
+                >
+                  <div className="flex items-center gap-2 text-sm font-display font-semibold text-[#E8ECF4]">
+                    <Play size={15} className="text-[#4F8CFF]" />
+                    Local DLL Candidate Repair
+                  </div>
+                  <div className="mt-2 text-xs text-[#AAB4C5] leading-relaxed">
+                    Test DLL candidates beside the EXE, relaunch the program, and keep the first version that clears the same error.
+                  </div>
+                  <div className="mt-3 text-[10px] font-mono text-[#4A5568] group-hover:text-[#4F8CFF] transition-colors">
+                    {resultTargetExecutablePath
+                      ? 'Click to jump into Guided Fix and start the DLL path'
+                      : 'Click to jump into Guided Fix and choose the EXE there first'}
+                  </div>
+                </button>
+              )}
+            </div>
+
+            {resultLooksLikeDllRepair && result.resources?.length > 0 && (
+              <button
+                onClick={() => sendToGuidedFix('instant_dll')}
+                className="group w-full text-left rounded-xl border border-[#1E2433] bg-[#0A0C10] px-4 py-4 transition-all hover:border-[#FFD166]/35 hover:bg-[#0D131A] cursor-pointer"
+              >
+                <div className="flex items-center gap-2 text-sm font-display font-semibold text-[#E8ECF4]">
+                  <ExternalLink size={15} className="text-[#FFD166]" />
+                  Instant DLL Autofix
+                </div>
+                <div className="mt-2 text-xs text-[#AAB4C5] leading-relaxed">
+                  Start the one-trigger DLL flow: use DLL-files first, let Selenium retrieve the best candidate automatically, then let Guided Fix deploy it beside the EXE and test the launch.
+                </div>
+                <div className="mt-3 text-[10px] font-mono text-[#4A5568] group-hover:text-[#FFD166] transition-colors">
+                  Ctrl+U can start this full path automatically when the EXE path is resolved
+                </div>
+              </button>
+            )}
+
+            {resultTargetExecutablePath && (
+              <div className="rounded-xl border border-[#1E2433] bg-[#0A0F16] p-3 text-[11px] font-mono text-[#AAB4C5] break-all">
+                <span className="text-[#4A5568]">Resolved EXE:</span> {resultTargetExecutablePath}
+              </div>
+            )}
           </div>
         </div>
       )}

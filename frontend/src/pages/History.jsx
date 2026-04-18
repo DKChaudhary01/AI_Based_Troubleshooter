@@ -5,6 +5,21 @@ import { formatDistanceToNow } from 'date-fns'
 import SeverityBadge from '../components/SeverityBadge'
 import { useApp } from '../utils/AppContext'
 
+function HistoryRowSkeleton() {
+  return (
+    <div className="card overflow-hidden animate-pulse">
+      <div className="flex items-center gap-3 px-4 py-3">
+        <div className="h-3.5 w-3.5 rounded bg-[#121826] flex-shrink-0" />
+        <div className="flex-1 min-w-0 space-y-2">
+          <div className="h-3 w-4/5 rounded bg-[#121826]" />
+          <div className="h-2.5 w-24 rounded bg-[#121826]" />
+        </div>
+        <div className="h-5 w-12 rounded bg-[#121826]" />
+      </div>
+    </div>
+  )
+}
+
 export default function History() {
   const navigate = useNavigate()
   const {
@@ -142,7 +157,12 @@ export default function History() {
       )}
 
       {historyLoading && history.length === 0 ? (
-        <div className="card p-10 text-center text-sm font-mono text-[#4A5568]">Loading history...</div>
+        <div className="space-y-2">
+          <HistoryRowSkeleton />
+          <HistoryRowSkeleton />
+          <HistoryRowSkeleton />
+          <HistoryRowSkeleton />
+        </div>
       ) : filtered.length === 0 ? (
         <div className="card p-10 text-center">
           <Clock size={24} className="text-[#4A5568] mx-auto mb-3" />

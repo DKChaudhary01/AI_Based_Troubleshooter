@@ -1,4 +1,4 @@
-﻿import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
   Activity,
@@ -12,12 +12,27 @@ import {
   Search,
   Sparkles,
   Wrench,
+  Gauge,
 } from 'lucide-react'
 import SeverityBadge from '../components/SeverityBadge'
 import { getDashboard } from '../utils/api'
 import { useApp } from '../utils/AppContext'
 
-function MetricBar({ label, value, icon: Icon, color }) {
+const DASHBOARD_CACHE_KEY = 'ctrl-you.dashboard-cache.v1'
+
+function readCachedDashboard() {
+  if (typeof window === 'undefined') return null
+  try {
+    const raw = window.localStorage.getItem(DASHBOARD_CACHE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+function MetricBar({ label, value, icon: Icon, color, loading = false, subtitle = '' }) {
   return (
     <div className="card p-4 flex flex-col gap-3">
       <div className="flex items-center justify-between">
@@ -25,13 +40,30 @@ function MetricBar({ label, value, icon: Icon, color }) {
           <Icon size={12} style={{ color }} />
           {label}
         </div>
-        <span className="text-sm font-bold font-mono" style={{ color }}>{value}%</span>
+        <span className="text-sm font-bold font-mono" style={{ color }}>
+          {loading ? '...' : `${value}%`}
+        </span>
       </div>
       <div className="h-1.5 bg-[#1E2433] rounded-full overflow-hidden">
-        <div
-          className="h-full rounded-full transition-all duration-700"
-          style={{ width: `${value}%`, background: color, boxShadow: `0 0 8px ${color}60` }}
-        />
+        {loading ? (
+          <div
+            className="h-full rounded-full animate-pulse"
+            style={{
+              width: '38%',
+              background: `linear-gradient(90deg, ${color}30, ${color}, ${color}30)`,
+              boxShadow: `0 0 10px ${color}45`,
+              animationDuration: '1s',
+            }}
+          />
+        ) : (
+          <div
+            className="h-full rounded-full transition-all duration-700"
+            style={{ width: `${value}%`, background: color, boxShadow: `0 0 8px ${color}60` }}
+          />
+        )}
+      </div>
+      <div className="text-[10px] font-mono text-[#4A5568] min-h-[14px]">
+        {loading ? 'Syncing this signal...' : subtitle}
       </div>
     </div>
   )
@@ -56,20 +88,30 @@ function StatCard({ label, value, sub, icon: Icon, color }) {
 
 export default function Dashboard() {
   const navigate = useNavigate()
-  const { history, backendStatus, assistantStatus, currentAnalysis, setCurrentAnalysis } = useApp()
-  const [dashboard, setDashboard] = useState(null)
+  const { history, backendStatus, assistantPreference, assistantStatus, currentAnalysis, refreshTick, setCurrentAnalysis } = useApp()
+  const [dashboard, setDashboard] = useState(() => readCachedDashboard())
+  const [displayMetrics, setDisplayMetrics] = useState(() => readCachedDashboard()?.metrics || { cpu: 0, memory: 0, activity: 0 })
   const [loading, setLoading] = useState(true)
+  const [refreshing, setRefreshing] = useState(false)
   const [error, setError] = useState('')
+  const [lastUpdatedAt, setLastUpdatedAt] = useState(() => Date.now())
+  const [secondsSinceUpdate, setSecondsSinceUpdate] = useState(0)
+  const animationFrameRef = useRef(null)
 
   useEffect(() => {
     let cancelled = false
 
-    async function load() {
+    async function load({ initial = false } = {}) {
+      if (!initial && !cancelled) {
+        setRefreshing(true)
+      }
       try {
         const data = await getDashboard()
         if (!cancelled) {
           setDashboard(data)
           setError('')
+          setLastUpdatedAt(Date.now())
+          setSecondsSinceUpdate(0)
         }
       } catch (err) {
         if (!cancelled) {
@@ -78,17 +120,39 @@ export default function Dashboard() {
       } finally {
         if (!cancelled) {
           setLoading(false)
+          setRefreshing(false)
         }
       }
     }
 
-    load()
-    const intervalId = window.setInterval(load, 15000)
+    load({ initial: true })
+    const intervalId = window.setInterval(() => {
+      void load({ initial: false })
+    }, backendStatus.online ? 5000 : 2500)
     return () => {
       cancelled = true
       window.clearInterval(intervalId)
     }
-  }, [])
+  }, [backendStatus.online, refreshTick])
+
+  useEffect(() => {
+    const intervalId = window.setInterval(() => {
+      setSecondsSinceUpdate(Math.max(0, Math.floor((Date.now() - lastUpdatedAt) / 1000)))
+    }, 1000)
+
+    return () => {
+      window.clearInterval(intervalId)
+    }
+  }, [lastUpdatedAt])
+
+  useEffect(() => {
+    if (!dashboard || typeof window === 'undefined') return
+    try {
+      window.localStorage.setItem(DASHBOARD_CACHE_KEY, JSON.stringify(dashboard))
+    } catch {
+      // Ignore cache write failures and keep the dashboard usable.
+    }
+  }, [dashboard])
 
   const summary = dashboard?.summary || {
     total_analyzed: history.length,
@@ -99,6 +163,50 @@ export default function Dashboard() {
   }
   const metrics = dashboard?.metrics || { cpu: 0, memory: 0, activity: 0 }
   const recent = dashboard?.recentErrors?.length ? dashboard.recentErrors : history.slice(0, 4)
+  const assistantSummary = assistantStatus.provider === 'local'
+    ? assistantPreference === 'local'
+      ? 'local mode ready'
+      : 'local fallback ready'
+    : `${assistantStatus.provider} connected`
+  const showMetricWarmup = loading && !dashboard
+  const hasCachedDashboard = Boolean(dashboard)
+
+  useEffect(() => {
+    const target = {
+      cpu: Number(metrics.cpu || 0),
+      memory: Number(metrics.memory || 0),
+      activity: Number(metrics.activity || 0),
+    }
+
+    if (animationFrameRef.current) {
+      window.cancelAnimationFrame(animationFrameRef.current)
+    }
+
+    const start = performance.now()
+    const initial = { ...displayMetrics }
+    const duration = 540
+
+    const tick = (now) => {
+      const progress = Math.min(1, (now - start) / duration)
+      const eased = 1 - Math.pow(1 - progress, 3)
+      setDisplayMetrics({
+        cpu: Math.round(initial.cpu + (target.cpu - initial.cpu) * eased),
+        memory: Math.round(initial.memory + (target.memory - initial.memory) * eased),
+        activity: Math.round(initial.activity + (target.activity - initial.activity) * eased),
+      })
+
+      if (progress < 1) {
+        animationFrameRef.current = window.requestAnimationFrame(tick)
+      }
+    }
+
+    animationFrameRef.current = window.requestAnimationFrame(tick)
+    return () => {
+      if (animationFrameRef.current) {
+        window.cancelAnimationFrame(animationFrameRef.current)
+      }
+    }
+  }, [metrics.cpu, metrics.memory, metrics.activity])
 
   function resumeFromDashboard(entry) {
     setCurrentAnalysis(entry)
@@ -135,12 +243,15 @@ export default function Dashboard() {
             AI desktop troubleshooter, ready when you are
           </h2>
           <p className="text-sm text-[#8892A4]">
-            {summary.total_analyzed} analyses stored | {summary.critical_count} urgent issues | {assistantStatus.available ? 'Gemini connected' : 'local fallback ready'}
+            {summary.total_analyzed} analyses stored | {summary.critical_count} urgent issues | {assistantSummary}
           </p>
         </div>
         <div className="text-right">
           <div className="text-xs font-mono text-[#4A5568]">BACKEND UPTIME</div>
           <div className="text-sm font-mono text-[#06D6A0]">{summary.uptime}</div>
+          <div className="mt-1 text-[10px] font-mono text-[#4A5568]">
+            {refreshing ? 'refreshing now...' : `updated ${secondsSinceUpdate}s ago`}
+          </div>
         </div>
       </div>
 
@@ -160,12 +271,40 @@ export default function Dashboard() {
       <div>
         <div className="flex items-center justify-between mb-3">
           <div className="text-[10px] font-mono text-[#4A5568] tracking-widest">LIVE METRICS</div>
-          {loading && <RefreshCw size={12} className="text-[#4A5568] animate-spin" />}
+          <div className="flex items-center gap-2">
+            {(loading || refreshing) && <RefreshCw size={12} className="text-[#4A5568] animate-spin" />}
+            {(loading || refreshing) && (
+              <span className="text-[10px] font-mono text-[#4A5568]">
+                {loading && !hasCachedDashboard ? 'Warming up live signals...' : 'Refreshing live signals...'}
+              </span>
+            )}
+          </div>
         </div>
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-          <MetricBar label="CPU USAGE" value={metrics.cpu} icon={Cpu} color="#00F5D4" />
-          <MetricBar label="MEMORY" value={metrics.memory} icon={HardDrive} color="#FFD166" />
-          <MetricBar label="ACTIVITY" value={metrics.activity} icon={Activity} color="#3B82F6" />
+          <MetricBar
+            label="CPU USAGE"
+            value={displayMetrics.cpu}
+            icon={Cpu}
+            color="#00F5D4"
+            loading={showMetricWarmup}
+            subtitle="Live processor load on this PC"
+          />
+          <MetricBar
+            label="MEMORY"
+            value={displayMetrics.memory}
+            icon={HardDrive}
+            color="#FFD166"
+            loading={showMetricWarmup}
+            subtitle="Current physical RAM usage"
+          />
+          <MetricBar
+            label="RECENT ACTIVITY"
+            value={displayMetrics.activity}
+            icon={Activity}
+            color="#3B82F6"
+            loading={showMetricWarmup}
+            subtitle="Analyses + Guided Fix runs recorded in the last 24 hours"
+          />
         </div>
       </div>
 
@@ -207,6 +346,7 @@ export default function Dashboard() {
               { label: 'Analyze New Issue', desc: 'Parse a Windows or install problem', to: '/analyzer', color: '#00F5D4', icon: Search },
               { label: 'Review Guided Plan', desc: 'Resume the safest next sequence', to: '/autofix', color: '#06D6A0', icon: Wrench },
               { label: 'Inspect System State', desc: 'Open live machine details', to: '/system', color: '#3B82F6', icon: Sparkles },
+              { label: 'Optimize This PC', desc: 'Free junk space and review idle load', to: '/optimizer', color: '#FFD166', icon: Gauge },
             ].map(({ label, desc, to, color, icon: Icon }) => (
               <button
                 key={to}

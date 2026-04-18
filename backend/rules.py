@@ -31,6 +31,9 @@ DIRECTX_PREFIXES = (
     "xact",
 )
 WINDOWS_API_PREFIXES = ("api-ms-win-", "ext-ms-win-")
+INTEL_DRIVER_HINTS = ("intel", "intel graphics", "intel arc", "intel uhd", "intel hd graphics", "chipset")
+NVIDIA_DRIVER_HINTS = ("nvidia", "geforce", "rtx", "gtx", "quadro", "studio driver")
+AMD_DRIVER_HINTS = ("amd", "radeon", "adrenalin", "ryzen chipset", "firepro")
 MISSING_DLL_HINTS = (
     "was not found",
     "is missing",
@@ -44,6 +47,20 @@ MISSING_DLL_HINTS = (
     "0xc000007b",
     "entry point could not be located",
     "bad image",
+)
+ENTRY_POINT_HINTS = (
+    "entry point not found",
+    "procedure entry point",
+    "entry point could not be located",
+    "could not be located in the dynamic link library",
+)
+MILES_AUDIO_HINTS = (
+    "mss32",
+    "ail_",
+    "ail ",
+    "miles sound system",
+    "set_stream_volume",
+    "stream volume",
 )
 
 
@@ -60,12 +77,37 @@ def _looks_like_missing_dll(error_message: str, dll_name: str) -> bool:
     return any(hint in normalized for hint in MISSING_DLL_HINTS)
 
 
+def _looks_like_entry_point_failure(error_message: str) -> bool:
+    normalized = (error_message or "").strip().lower()
+    if not normalized:
+        return False
+    return any(hint in normalized for hint in ENTRY_POINT_HINTS)
+
+
 def _dll_files_search_url(dll_name: str) -> str:
     return f"https://www.dll-files.com/search/?q={quote(dll_name)}"
 
 
+def _dll_files_detail_url(dll_name: str) -> str:
+    normalized = quote(str(dll_name or "").strip())
+    return f"https://www.dll-files.com/{normalized}.html"
+
+
 def _resource(label: str, url: str, kind: str) -> dict[str, str]:
     return {"label": label, "url": url, "kind": kind}
+
+
+def _merge_resources(*resource_groups: list[dict[str, str]]) -> list[dict[str, str]]:
+    merged: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for group in resource_groups:
+        for resource in group:
+            key = (resource.get("label", ""), resource.get("url", ""))
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(resource)
+    return merged
 
 
 def _vcpp_resources(dll_name: str) -> list[dict[str, str]]:
@@ -99,8 +141,67 @@ def _directx_resources(dll_name: str) -> list[dict[str, str]]:
 
 def _generic_vendor_resources(dll_name: str) -> list[dict[str, str]]:
     return [
+        _resource(f"DLL-files page for {dll_name}", _dll_files_detail_url(dll_name), "manual"),
         _resource(f"DLL-files search for {dll_name}", _dll_files_search_url(dll_name), "manual"),
     ]
+
+
+def _driver_vendor_resources(error_message: str, signature: str) -> list[dict[str, str]]:
+    normalized = (error_message or "").lower()
+    if signature != "driver_device" and "driver" not in normalized:
+        return []
+
+    resources: list[dict[str, str]] = []
+
+    if any(hint in normalized for hint in INTEL_DRIVER_HINTS):
+        resources.extend(
+            [
+                _resource(
+                    "Intel Driver & Support Assistant",
+                    "https://www.intel.com/content/www/us/en/support/detect.html",
+                    "official",
+                ),
+                _resource(
+                    "Intel Download Center",
+                    "https://www.intel.com/content/www/us/en/download-center/home.html",
+                    "official",
+                ),
+            ]
+        )
+
+    if any(hint in normalized for hint in NVIDIA_DRIVER_HINTS):
+        resources.extend(
+            [
+                _resource(
+                    "NVIDIA Drivers",
+                    "https://www.nvidia.com/en-us/drivers/",
+                    "official",
+                ),
+                _resource(
+                    "NVIDIA Manual Driver Search",
+                    "https://www.nvidia.com/Download/index.aspx",
+                    "official",
+                ),
+            ]
+        )
+
+    if any(hint in normalized for hint in AMD_DRIVER_HINTS):
+        resources.extend(
+            [
+                _resource(
+                    "AMD Drivers & Support",
+                    "https://www.amd.com/en/support",
+                    "official",
+                ),
+                _resource(
+                    "AMD Driver Downloads",
+                    "https://www.amd.com/en/support/download/drivers.html",
+                    "official",
+                ),
+            ]
+        )
+
+    return resources
 
 
 def _build_game_folder_note(dll_name: str, error_message: str) -> str:
@@ -115,6 +216,69 @@ def _build_game_folder_note(dll_name: str, error_message: str) -> str:
         f"If you ever use a manual DLL copy as a last resort, place {dll_name} in the app or game folder that contains the main EXE. "
         "Do not copy random DLLs into C:\\Windows\\System32 or SysWOW64 unless the vendor documentation explicitly tells you to."
     )
+
+
+def _analyze_entry_point_failure(error_message: str) -> dict[str, Any]:
+    normalized = (error_message or "").lower()
+    looks_like_miles = any(hint in normalized for hint in MILES_AUDIO_HINTS) or "gta" in normalized or "myriad" in normalized
+
+    resources: list[dict[str, str]] = []
+    explanation: str
+    causes: list[str]
+    fix: str
+
+    if looks_like_miles:
+        resources = [
+            _resource("DLL-files page for mss32.dll", _dll_files_detail_url("mss32.dll"), "manual"),
+            _resource("DLL-files search for mss32.dll", _dll_files_search_url("mss32.dll"), "manual"),
+            _resource("Microsoft DirectX End-User Runtime Web Installer", "https://www.microsoft.com/en-us/download/details.aspx?id=35&lc=1033", "official"),
+            _resource("Microsoft DirectX End-User Runtimes (June 2010)", "https://www.microsoft.com/en-us/download/details.aspx?id=8109", "official"),
+        ]
+        explanation = (
+            "This looks like the wrong version of mss32.dll or a related Miles Sound System library, not a microphone/privacy problem. "
+            "The game found a DLL, but it is not the build that exports the entry point the EXE expects. "
+            "Older games and mods often require a specific Miles build, and newer mss32.dll releases are not always interchangeable."
+        )
+        causes = [
+            "The game or mod folder contains the wrong mss32.dll or Miles audio library build",
+            "Files from two different game/mod versions were mixed together",
+            "A reinstall, archive extract, or antivirus action replaced the original audio DLL with an incompatible copy",
+        ]
+        fix = (
+            "1. Reinstall or re-extract the game or mod from its trusted package so the matching audio DLL is restored.\n"
+            "2. Keep the Miles audio DLL next to the game EXE in the game folder; do not move it into System32.\n"
+            "3. If one mss32.dll build works and others fail with a new entry-point error, that strongly points to a version mismatch rather than a missing Windows component.\n"
+            "4. Older game builds may need an older Miles library, so do not assume the newest mss32.dll is the right one.\n"
+            "5. If the issue started after swapping mods or copying DLLs, remove the mismatched files and restore the last known-good game folder.\n"
+            "6. If the package is an older game build, install the official Microsoft DirectX runtime below as a prerequisite.\n"
+            "7. Use the DLL-files link only as a manual last resort if the trusted package truly does not include the needed file."
+        )
+    else:
+        explanation = (
+            "This is an entry-point mismatch. The app found a DLL, but the file is not the version the executable was built against, "
+            "so the expected exported function is missing."
+        )
+        causes = [
+            "The application is loading the wrong DLL version from its folder or PATH",
+            "A reinstall left a mix of old and new files in the same app directory",
+            "A copied 32-bit/64-bit runtime or third-party DLL does not match the program build",
+        ]
+        fix = (
+            "1. Repair or reinstall the affected app from its trusted installer so the matching DLL set is restored.\n"
+            "2. Remove manually copied DLLs from the app folder before reinstalling.\n"
+            "3. If the app depends on older game runtimes, install the official Microsoft runtime packages the vendor expects.\n"
+            "4. Avoid random DLL replacements in Windows system folders."
+        )
+
+    return {
+        "severity": "warning",
+        "language": "Installer",
+        "confidence": 94 if looks_like_miles else 91,
+        "explanation": explanation,
+        "fix": fix,
+        "causes": causes,
+        "resources": resources,
+    }
 
 
 def _analyze_missing_dll(error_message: str, dll_name: str) -> dict[str, Any]:
@@ -233,16 +397,26 @@ def analyze_error_text(error_message: str, language_hint: str = "") -> dict[str,
         analysis = _analyze_missing_dll(error_message, dll_name)
         analysis["language"] = language_hint.strip() or analysis["language"]
         return analysis
+    if _looks_like_entry_point_failure(error_message):
+        analysis = _analyze_entry_point_failure(error_message)
+        analysis["language"] = language_hint.strip() or analysis["language"]
+        return analysis
 
     profile = get_issue_profile(signature)
     language = language_hint.strip() or profile["language"]
+    resources = _merge_resources(profile.get("resources", []), _driver_vendor_resources(error_message, signature))
+    fix = profile["fix"]
+    if resources and signature == "driver_device":
+        fix = (
+            f"{fix} If Windows Update does not find the right package, use the official vendor download links below for the manual driver page."
+        )
 
     return {
         "severity": profile["severity"],
         "language": language,
         "confidence": profile["confidence"],
         "explanation": profile["explanation"],
-        "fix": profile["fix"],
+        "fix": fix,
         "causes": profile["causes"],
-        "resources": profile.get("resources", []),
+        "resources": resources,
     }

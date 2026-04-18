@@ -3,10 +3,11 @@ from __future__ import annotations
 import json
 import sqlite3
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any, Optional
 
-BASE_DIR = Path(__file__).resolve().parent
+from runtime_paths import runtime_data_dir
+
+BASE_DIR = runtime_data_dir()
 DB_PATH = BASE_DIR / "ctrl_you.db"
 
 
@@ -28,7 +29,9 @@ def init_db() -> None:
                 fix TEXT NOT NULL,
                 causes_json TEXT NOT NULL,
                 confidence INTEGER NOT NULL,
-                resources_json TEXT NOT NULL DEFAULT '[]'
+                resources_json TEXT NOT NULL DEFAULT '[]',
+                source TEXT NOT NULL DEFAULT 'text',
+                extracted_text TEXT NOT NULL DEFAULT ''
             );
 
             CREATE TABLE IF NOT EXISTS fix_runs (
@@ -47,6 +50,10 @@ def init_db() -> None:
         columns = {row[1] for row in conn.execute("PRAGMA table_info(analyses)").fetchall()}
         if "resources_json" not in columns:
             conn.execute("ALTER TABLE analyses ADD COLUMN resources_json TEXT NOT NULL DEFAULT '[]'")
+        if "source" not in columns:
+            conn.execute("ALTER TABLE analyses ADD COLUMN source TEXT NOT NULL DEFAULT 'text'")
+        if "extracted_text" not in columns:
+            conn.execute("ALTER TABLE analyses ADD COLUMN extracted_text TEXT NOT NULL DEFAULT ''")
         conn.commit()
 
 
@@ -68,6 +75,8 @@ def map_analysis_row(row: sqlite3.Row) -> dict[str, Any]:
         "causes": json.loads(row["causes_json"] or "[]"),
         "confidence": row["confidence"],
         "resources": json.loads(row["resources_json"] or "[]"),
+        "source": row["source"] if "source" in row.keys() else "text",
+        "extracted_text": row["extracted_text"] if "extracted_text" in row.keys() else "",
     }
 
 
@@ -77,7 +86,13 @@ def fetch_analysis(analysis_id: int) -> Optional[dict[str, Any]]:
     return map_analysis_row(row) if row else None
 
 
-def insert_analysis(error_message: str, analysis: dict[str, Any]) -> dict[str, Any]:
+def insert_analysis(
+    error_message: str,
+    analysis: dict[str, Any],
+    *,
+    source: str = "text",
+    extracted_text: str = "",
+) -> dict[str, Any]:
     timestamp = utc_now()
     with get_connection() as conn:
         cursor = conn.execute(
@@ -91,9 +106,11 @@ def insert_analysis(error_message: str, analysis: dict[str, Any]) -> dict[str, A
                 fix,
                 causes_json,
                 confidence,
-                resources_json
+                resources_json,
+                source,
+                extracted_text
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 timestamp,
@@ -105,6 +122,8 @@ def insert_analysis(error_message: str, analysis: dict[str, Any]) -> dict[str, A
                 json.dumps(analysis["causes"]),
                 analysis["confidence"],
                 json.dumps(analysis.get("resources", [])),
+                source or "text",
+                extracted_text or "",
             ),
         )
         analysis_id = cursor.lastrowid
@@ -124,8 +143,17 @@ def fetch_history(limit: int = 100, severity: str = "", search: str = "") -> lis
         params.append(severity.lower())
 
     if search:
-        clauses.append("LOWER(error_message) LIKE ?")
-        params.append(f"%{search.lower()}%")
+        search_term = f"%{search.lower()}%"
+        clauses.append(
+            "("
+            "LOWER(error_message) LIKE ? OR "
+            "LOWER(explanation) LIKE ? OR "
+            "LOWER(fix) LIKE ? OR "
+            "LOWER(causes_json) LIKE ? OR "
+            "LOWER(extracted_text) LIKE ?"
+            ")"
+        )
+        params.extend([search_term, search_term, search_term, search_term, search_term])
 
     query = "SELECT * FROM analyses"
     if clauses:
