@@ -11,6 +11,7 @@ import {
   ThumbsDown,
   Sparkles,
   Pencil,
+  RotateCcw,
   Trash2,
   Mic,
   MicOff,
@@ -19,6 +20,7 @@ import {
   Monitor,
   Copy,
   ChevronRight,
+  Globe2,
 } from 'lucide-react'
 import {
   chatWithAssistant,
@@ -33,12 +35,23 @@ import { useApp } from '../utils/AppContext'
 import {
   findPreferredSpeechVoice,
   getVoiceProfile,
+  normalizeVoiceEngine,
   normalizeVoiceProfile,
   resolveVoiceProfileFromPrompt,
 } from '../utils/voiceProfiles'
+import MessageFormattedText from './MessageFormattedText'
 
 const CHAT_STORAGE_KEY = 'ctrl-you.assistant-chat.v2'
 const LIVE_PREFS_STORAGE_KEY = 'ctrl-you.assistant-live.v2'
+const PROFILE_AVATAR_STORAGE_KEY = 'ctrl-you.profile-avatar.v1'
+const COMPOSER_EXAMPLES = [
+  'dll missing in GTA Myriad',
+  'open display settings',
+  'set a timer for 10 seconds',
+  'scan C drive junk safely',
+  'play GOT theme on YouTube',
+  'camera not working after update',
+]
 const CONTEXT_STOPWORDS = new Set([
   'a', 'an', 'and', 'are', 'be', 'can', 'could', 'did', 'do', 'for', 'from', 'have', 'help', 'how',
   'i', 'if', 'in', 'into', 'is', 'it', 'me', 'my', 'of', 'on', 'or', 'please', 'that', 'the', 'this',
@@ -48,6 +61,101 @@ const CONTEXT_STOPWORDS = new Set([
 function getSpeechRecognitionCtor() {
   if (typeof window === 'undefined') return null
   return window.SpeechRecognition || window.webkitSpeechRecognition || null
+}
+
+function readStoredAvatar() {
+  if (typeof window === 'undefined') return ''
+  try {
+    return window.localStorage.getItem(PROFILE_AVATAR_STORAGE_KEY) || ''
+  } catch {
+    return ''
+  }
+}
+
+function ChatGptMark({ size = 14 }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" className="drop-shadow-[0_0_8px_rgba(88,255,216,0.72)]">
+      <path
+        fill="currentColor"
+        d="M22.282 9.821a5.985 5.985 0 0 0-.516-4.911 6.046 6.046 0 0 0-6.51-2.9A6.065 6.065 0 0 0 4.981 4.182a5.985 5.985 0 0 0-3.998 2.9 6.046 6.046 0 0 0 .743 7.097 5.98 5.98 0 0 0 .511 4.91 6.051 6.051 0 0 0 6.515 2.9A5.985 5.985 0 0 0 13.26 24a6.056 6.056 0 0 0 5.772-4.206 5.99 5.99 0 0 0 3.997-2.9 6.056 6.056 0 0 0-.747-7.073ZM13.26 22.43a4.476 4.476 0 0 1-2.877-1.041l.142-.08 4.778-2.759a.795.795 0 0 0 .393-.681v-6.737l2.02 1.169a.071.071 0 0 1 .039.052v5.583a4.504 4.504 0 0 1-4.495 4.494Zm-9.661-4.126a4.471 4.471 0 0 1-.535-3.014l.142.085 4.783 2.758a.771.771 0 0 0 .781 0l5.843-3.369v2.333a.08.08 0 0 1-.034.061L9.74 19.95a4.499 4.499 0 0 1-6.141-1.646ZM2.341 7.896a4.485 4.485 0 0 1 2.365-1.973V11.6a.766.766 0 0 0 .388.676l5.814 3.354-2.02 1.169a.076.076 0 0 1-.071 0l-4.83-2.787a4.504 4.504 0 0 1-1.646-6.116Zm16.596 3.855-5.833-3.387L15.12 7.2a.076.076 0 0 1 .071 0l4.83 2.791a4.494 4.494 0 0 1-.676 8.104v-5.677a.79.79 0 0 0-.407-.667Zm2.011-3.023-.142-.085-4.774-2.782a.776.776 0 0 0-.785 0L9.409 9.23V6.897a.066.066 0 0 1 .028-.061l4.83-2.787a4.499 4.499 0 0 1 6.68 4.66ZM8.307 12.863l-2.02-1.164a.08.08 0 0 1-.039-.061V6.074a4.499 4.499 0 0 1 7.376-3.453l-.142.08-4.779 2.758a.795.795 0 0 0-.392.682Zm1.097-2.365 2.602-1.5 2.607 1.5v2.999l-2.597 1.5-2.607-1.5Z"
+      />
+    </svg>
+  )
+}
+
+function GeminiMark({ size = 14 }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <path d="M12 2.8c.8 4.7 3.5 7.4 8.2 8.2-4.7.8-7.4 3.5-8.2 8.2-.8-4.7-3.5-7.4-8.2-8.2 4.7-.8 7.4-3.5 8.2-8.2Z" fill="currentColor" />
+      <path d="M18.7 3.7c.3 1.7 1.3 2.7 3 3-1.7.3-2.7 1.3-3 3-.3-1.7-1.3-2.7-3-3 1.7-.3 2.7-1.3 3-3Z" fill="currentColor" opacity="0.72" />
+    </svg>
+  )
+}
+
+function AssistantAvatar({ provider }) {
+  const normalizedProvider = String(provider || 'local').toLowerCase()
+  if (normalizedProvider.includes('openai')) {
+    return (
+      <div className="w-7 h-7 rounded-lg bg-[#06110F] border border-[#10A37F]/35 flex-shrink-0 flex items-center justify-center mt-0.5 text-[#78FFD7] shadow-[0_0_16px_rgba(16,163,127,0.18),inset_0_0_14px_rgba(16,163,127,0.08)]">
+        <ChatGptMark size={16} />
+      </div>
+    )
+  }
+  if (normalizedProvider.includes('gemini')) {
+    return (
+      <div className="w-7 h-7 rounded-lg bg-[linear-gradient(135deg,rgba(66,133,244,0.18),rgba(168,85,247,0.16))] border border-[#8B5CF6]/25 flex-shrink-0 flex items-center justify-center mt-0.5 text-[#BBA7FF]">
+        <GeminiMark size={15} />
+      </div>
+    )
+  }
+  if (normalizedProvider.includes('web') || normalizedProvider.includes('online_db')) {
+    return (
+      <div className="w-7 h-7 rounded-lg bg-[#3B82F6]/10 border border-[#3B82F6]/25 flex-shrink-0 flex items-center justify-center mt-0.5">
+        <Globe2 size={14} className="text-[#93C5FD]" />
+      </div>
+    )
+  }
+  return (
+    <div className="w-7 h-7 rounded-lg bg-[#00F5D4]/10 border border-[#00F5D4]/20 flex-shrink-0 flex items-center justify-center mt-0.5">
+      <Bot size={13} className="text-[#00F5D4]" />
+    </div>
+  )
+}
+
+function UserAvatar({ avatarDataUrl }) {
+  return (
+    <div className="w-7 h-7 rounded-lg bg-[#3B82F6]/10 border border-[#3B82F6]/20 flex-shrink-0 flex items-center justify-center mt-0.5 overflow-hidden">
+      {avatarDataUrl ? (
+        <img src={avatarDataUrl} alt="You" className="h-full w-full object-cover" />
+      ) : (
+        <User size={13} className="text-[#3B82F6]" />
+      )}
+    </div>
+  )
+}
+
+function ProviderHeaderOrb({ provider, active = false }) {
+  const normalizedProvider = String(provider || 'local').toLowerCase()
+  const content = normalizedProvider.includes('openai')
+    ? <ChatGptMark size={24} />
+    : normalizedProvider.includes('gemini')
+      ? <GeminiMark size={23} />
+      : normalizedProvider.includes('web') || normalizedProvider.includes('online_db')
+        ? <Globe2 size={22} />
+        : <Bot size={22} />
+  const toneClass = normalizedProvider.includes('openai')
+    ? 'provider-openai'
+    : normalizedProvider.includes('gemini')
+      ? 'provider-gemini'
+      : normalizedProvider.includes('web') || normalizedProvider.includes('online_db')
+        ? 'provider-web'
+        : 'provider-local'
+
+  return (
+    <div className={`assistant-provider-orb ${toneClass} ${active ? 'live-active' : ''}`}>
+      {content}
+    </div>
+  )
 }
 
 function supportsMediaCapture() {
@@ -78,6 +186,15 @@ function isPermissionDeniedError(error) {
     || text.includes('service-not-allowed')
     || text.includes('permissiondismissederror')
   )
+}
+
+function friendlyTranscriptionError(error) {
+  const text = String(error?.message || error || '').trim()
+  if (!text) return 'Voice transcription failed. Please try again.'
+  if (text.length > 220 || text.includes('base64') || text.includes('data:audio') || text.includes('audio_data')) {
+    return 'Voice transcription failed before text could be extracted. Please retry, or check the selected speech provider/API key.'
+  }
+  return text
 }
 
 function describeVoiceError(error) {
@@ -282,7 +399,11 @@ function relevanceScore(questionTokens, text) {
 }
 
 function isScreenVisibilityQuestion(text) {
-  const value = String(text || '').trim().toLowerCase()
+  const value = String(text || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\bscr+e+n\b/g, 'screen')
+    .replace(/\bshar(?:ed|e)?\s+scr+e+n\b/g, 'shared screen')
   if (!value) return false
 
   return (
@@ -290,6 +411,8 @@ function isScreenVisibilityQuestion(text) {
     || /\bcan you read(?: my)? (?:screen|window|display)\b/.test(value)
     || /\bwhat do you see on(?: my)? (?:screen|window|display)\b/.test(value)
     || /\bdo you see(?: my)? (?:screen|window|display)\b/.test(value)
+    || /\bdo you see .*?\b(?:screen|window|display)\b/.test(value)
+    || (/\b(?:see|read|look|watch|visible)\b/.test(value) && /\b(?:screen|window|display|shared)\b/.test(value))
   )
 }
 
@@ -436,6 +559,7 @@ export default function AIChat({ onClose, embedded = false, appSettings = {}, up
   const [livePanelExpanded, setLivePanelExpanded] = useState(storedLivePrefs.panelExpanded)
   const [listening, setListening] = useState(false)
   const [speaking, setSpeaking] = useState(false)
+  const [speakingMessageId, setSpeakingMessageId] = useState('')
   const [screenSharing, setScreenSharing] = useState(false)
   const [speechSupported, setSpeechSupported] = useState(Boolean(getSpeechRecognitionCtor()))
   const [speechRecognitionHealthy, setSpeechRecognitionHealthy] = useState(true)
@@ -444,12 +568,18 @@ export default function AIChat({ onClose, embedded = false, appSettings = {}, up
   const [voiceBusy, setVoiceBusy] = useState(false)
   const [voiceBars, setVoiceBars] = useState(defaultVoiceBars())
   const [interimTranscript, setInterimTranscript] = useState('')
+  const [avatarDataUrl, setAvatarDataUrl] = useState(() => readStoredAvatar())
+  const [inputFocused, setInputFocused] = useState(false)
+  const [exampleIndex, setExampleIndex] = useState(0)
+  const [micLevel, setMicLevel] = useState(0)
   const [liveStatus, setLiveStatus] = useState('')
   const bottomRef = useRef(null)
   const messagesRef = useRef(messages)
   const loadingRef = useRef(false)
   const liveModeRef = useRef(liveMode)
   const voiceRepliesEnabledRef = useRef(voiceRepliesEnabled)
+  const speakingRef = useRef(speaking)
+  const speakingMessageIdRef = useRef(speakingMessageId)
   const listeningRef = useRef(false)
   const assistantPreferenceRef = useRef(assistantPreference)
   const recognitionRef = useRef(null)
@@ -497,6 +627,14 @@ export default function AIChat({ onClose, embedded = false, appSettings = {}, up
   }, [voiceRepliesEnabled])
 
   useEffect(() => {
+    speakingRef.current = speaking
+  }, [speaking])
+
+  useEffect(() => {
+    speakingMessageIdRef.current = speakingMessageId
+  }, [speakingMessageId])
+
+  useEffect(() => {
     assistantPreferenceRef.current = assistantPreference
   }, [assistantPreference])
 
@@ -533,6 +671,65 @@ export default function AIChat({ onClose, embedded = false, appSettings = {}, up
     setSpeechSupported(Boolean(getSpeechRecognitionCtor()))
     setMediaCaptureSupported(supportsMediaCapture())
     setTtsSupported('speechSynthesis' in window)
+  }, [])
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined
+
+    function toggleVoiceRepliesFromShortcut() {
+      setVoiceRepliesEnabled((current) => {
+        const next = !current
+        voiceRepliesEnabledRef.current = next
+        if (!next) {
+          stopSpeaking()
+          setLiveStatus('Voice replies are off.')
+        } else {
+          setLiveStatus('Voice replies are on.')
+        }
+        showNotification(next ? 'Voice replies turned on.' : 'Voice replies turned off.')
+        return next
+      })
+    }
+
+    function readLastResponseFromShortcut() {
+      const lastAssistantMessage = [...messagesRef.current]
+        .reverse()
+        .find((message) => message.role === 'assistant' && !message.isSeed && String(message.text || '').trim())
+      if (!lastAssistantMessage) {
+        showNotification('No assistant response to read yet.', 'error')
+        return
+      }
+      if (speakingRef.current && speakingMessageIdRef.current === lastAssistantMessage.id) {
+        stopSpeaking()
+        return
+      }
+      setSpeakingMessageId(lastAssistantMessage.id)
+      void speakReply(lastAssistantMessage.text, { force: true })
+    }
+
+    function refreshAvatar(event) {
+      if (!event || event.key === PROFILE_AVATAR_STORAGE_KEY) {
+        setAvatarDataUrl(readStoredAvatar())
+      }
+    }
+
+    window.addEventListener('ctrl-you-toggle-voice-replies', toggleVoiceRepliesFromShortcut)
+    window.addEventListener('ctrl-you-read-last-response', readLastResponseFromShortcut)
+    window.addEventListener('storage', refreshAvatar)
+    window.addEventListener('focus', refreshAvatar)
+    return () => {
+      window.removeEventListener('ctrl-you-toggle-voice-replies', toggleVoiceRepliesFromShortcut)
+      window.removeEventListener('ctrl-you-read-last-response', readLastResponseFromShortcut)
+      window.removeEventListener('storage', refreshAvatar)
+      window.removeEventListener('focus', refreshAvatar)
+    }
+  }, [])
+
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      setExampleIndex((current) => (current + 1) % COMPOSER_EXAMPLES.length)
+    }, 2800)
+    return () => window.clearInterval(id)
   }, [])
 
   useEffect(() => {
@@ -595,7 +792,9 @@ export default function AIChat({ onClose, embedded = false, appSettings = {}, up
   const selectedProviderStatus = assistantPreference === 'auto'
     ? (availableProviders[assistantStatus.provider] || assistantStatus)
     : (availableProviders[assistantPreference] || assistantStatus)
+  const voiceEngineStatusMap = assistantStatus.voice_engines || {}
   const selectedVoiceProfile = normalizeVoiceProfile(appSettings?.voiceProfile)
+  const selectedVoiceEngine = normalizeVoiceEngine(appSettings?.voiceEngine)
   const openAiVoiceAvailable = Boolean(availableProviders.openai?.available || assistantStatus.provider === 'openai')
   const browserVoiceMode = speechSupported && speechRecognitionHealthy
   const backendVoiceMode = openAiVoiceAvailable && mediaCaptureSupported
@@ -603,6 +802,7 @@ export default function AIChat({ onClose, embedded = false, appSettings = {}, up
 
   function resetVoiceBars() {
     setVoiceBars(defaultVoiceBars())
+    setMicLevel(0)
   }
 
   async function stopMicMonitoring() {
@@ -660,6 +860,7 @@ export default function AIChat({ onClose, embedded = false, appSettings = {}, up
       micLevelRef.current = analyserDataRef.current.length
         ? analyserDataRef.current.reduce((sum, value) => sum + value, 0) / (analyserDataRef.current.length * 255)
         : 0
+      setMicLevel(micLevelRef.current)
       setVoiceBars(nextBars)
       analyserFrameRef.current = window.requestAnimationFrame(tick)
     }
@@ -686,6 +887,7 @@ export default function AIChat({ onClose, embedded = false, appSettings = {}, up
       window.speechSynthesis.cancel()
     }
     setSpeaking(false)
+    setSpeakingMessageId('')
   }
 
   function stopBackendAutoStop() {
@@ -768,11 +970,12 @@ export default function AIChat({ onClose, embedded = false, appSettings = {}, up
     }, delay)
   }
 
-  async function speakReply(text) {
-    if (!voiceRepliesEnabledRef.current) {
+  async function speakReply(text, { force = false } = {}) {
+    if (!force && !voiceRepliesEnabledRef.current) {
       if (liveModeRef.current) {
         scheduleLiveListening(450)
       }
+      setSpeakingMessageId('')
       return
     }
 
@@ -792,6 +995,7 @@ export default function AIChat({ onClose, embedded = false, appSettings = {}, up
       if (liveModeRef.current) {
         scheduleLiveListening(450)
       }
+      setSpeakingMessageId('')
       return
     }
 
@@ -801,17 +1005,20 @@ export default function AIChat({ onClose, embedded = false, appSettings = {}, up
       : []
     const preferredBrowserVoice = findPreferredSpeechVoice(browserVoices, selectedVoiceProfile)
     const fallbackBrowserVoice = preferredBrowserVoice || findPreferredSpeechVoice(browserVoices, 'soft_english')
-    const shouldPreferBrowserVoice = Boolean(fallbackBrowserVoice) && voiceProfile.preferBrowser
+    const shouldPreferBrowserVoice = selectedVoiceEngine === 'browser'
+      || (Boolean(fallbackBrowserVoice) && selectedVoiceEngine === 'auto' && voiceProfile.preferBrowser)
 
-    if (openAiVoiceAvailable && !shouldPreferBrowserVoice) {
+    if (!shouldPreferBrowserVoice) {
       try {
         setSpeaking(true)
         const speech = await synthesizeAssistantSpeech(message, {
-          provider: 'openai',
+          provider: selectedVoiceEngine === 'openai' ? 'openai' : assistantPreferenceRef.current,
           voiceProfile: selectedVoiceProfile,
+          voiceEngine: selectedVoiceEngine,
         })
         if (requestId !== speechRequestRef.current) {
           setSpeaking(false)
+          setSpeakingMessageId('')
           return
         }
         const audio = new Audio(speech.audio_data)
@@ -822,6 +1029,7 @@ export default function AIChat({ onClose, embedded = false, appSettings = {}, up
           }
           if (requestId !== speechRequestRef.current) return
           setSpeaking(false)
+          setSpeakingMessageId('')
           if (liveModeRef.current) {
             scheduleLiveListening(450)
           }
@@ -832,6 +1040,7 @@ export default function AIChat({ onClose, embedded = false, appSettings = {}, up
           }
           if (requestId !== speechRequestRef.current) return
           setSpeaking(false)
+          setSpeakingMessageId('')
           if (liveModeRef.current) {
             scheduleLiveListening(450)
           }
@@ -839,12 +1048,13 @@ export default function AIChat({ onClose, embedded = false, appSettings = {}, up
         await audio.play()
         return
       } catch (error) {
-        setLiveStatus('OpenAI voice reply is unavailable right now, so I switched to local speech.')
+        setLiveStatus('The selected reply voice engine is unavailable right now, so I switched to local speech.')
       }
     }
 
     if (!ttsSupported || typeof window === 'undefined') {
       setSpeaking(false)
+      setSpeakingMessageId('')
       if (liveModeRef.current) {
         scheduleLiveListening(450)
       }
@@ -870,6 +1080,7 @@ export default function AIChat({ onClose, embedded = false, appSettings = {}, up
     utterance.onend = () => {
       if (requestId !== speechRequestRef.current) return
       setSpeaking(false)
+      setSpeakingMessageId('')
       if (liveModeRef.current) {
         scheduleLiveListening(450)
       }
@@ -877,6 +1088,7 @@ export default function AIChat({ onClose, embedded = false, appSettings = {}, up
     utterance.onerror = () => {
       if (requestId !== speechRequestRef.current) return
       setSpeaking(false)
+      setSpeakingMessageId('')
       if (liveModeRef.current) {
         scheduleLiveListening(450)
       }
@@ -1077,7 +1289,7 @@ export default function AIChat({ onClose, embedded = false, appSettings = {}, up
             setLiveStatus(`Heard: "${compactText(transcript, 90)}". Press send when you are ready.`)
           }
         } catch (error) {
-          showNotification(error.message || 'Voice transcription failed.', 'error')
+          showNotification(friendlyTranscriptionError(error), 'error')
           setLiveStatus('Voice capture is ready again when you want to retry.')
         } finally {
           setVoiceBusy(false)
@@ -1162,24 +1374,55 @@ export default function AIChat({ onClose, embedded = false, appSettings = {}, up
   }
 
   async function captureSharedFrame() {
-    const video = screenPreviewRef.current
-    if (!screenStreamRef.current || !video) return null
+    const stream = screenStreamRef.current
+    if (!stream) return null
 
-    if (video.readyState < 2) {
-      await new Promise((resolve) => window.setTimeout(resolve, 250))
+    let video = screenPreviewRef.current
+    let temporaryVideo = null
+    if (!video) {
+      temporaryVideo = document.createElement('video')
+      temporaryVideo.muted = true
+      temporaryVideo.playsInline = true
+      temporaryVideo.style.position = 'fixed'
+      temporaryVideo.style.left = '-10000px'
+      temporaryVideo.style.top = '0'
+      temporaryVideo.style.width = '1px'
+      temporaryVideo.style.height = '1px'
+      temporaryVideo.style.opacity = '0'
+      temporaryVideo.style.pointerEvents = 'none'
+      document.body.appendChild(temporaryVideo)
+      video = temporaryVideo
+    }
+
+    if (video.srcObject !== stream) {
+      video.srcObject = stream
+    }
+    await video.play().catch(() => {})
+
+    const startedAt = Date.now()
+    while ((video.readyState < 2 || !video.videoWidth || !video.videoHeight) && Date.now() - startedAt < 1800) {
+      await new Promise((resolve) => window.setTimeout(resolve, 120))
     }
 
     const width = video.videoWidth || 1280
     const height = video.videoHeight || 720
-    if (!width || !height) return null
+    if (!width || !height || video.readyState < 2) {
+      temporaryVideo?.remove()
+      return null
+    }
 
     const canvas = document.createElement('canvas')
     canvas.width = width
     canvas.height = height
     const context = canvas.getContext('2d')
-    if (!context) return null
+    if (!context) {
+      temporaryVideo?.remove()
+      return null
+    }
     context.drawImage(video, 0, 0, width, height)
-    return canvas.toDataURL('image/jpeg', 0.82)
+    const frame = canvas.toDataURL('image/jpeg', 0.82)
+    temporaryVideo?.remove()
+    return frame
   }
 
   async function buildScreenContext(question) {
@@ -1198,10 +1441,12 @@ export default function AIChat({ onClose, embedded = false, appSettings = {}, up
 
       const vision = await getAssistantVisionContext(imageData, '', question, assistantPreferenceRef.current)
       const context = [
+        'Live shared screen frame captured successfully. Use this screen evidence directly. Do not say you cannot see the screen unless the frame is unavailable.',
         vision.extracted_text ? `Visible screen text: ${vision.extracted_text}` : '',
         vision.error_message && vision.error_message !== vision.extracted_text ? `Screen issue guess: ${vision.error_message}` : '',
         vision.severity ? `Screen severity: ${vision.severity}` : '',
         vision.fix ? `Screen fix hint: ${vision.fix}` : '',
+        !vision.extracted_text && !vision.error_message ? 'Screen frame is visible, but no readable text or specific issue was extracted from it yet.' : '',
       ].filter(Boolean).join('\n')
 
       return {
@@ -1435,6 +1680,54 @@ export default function AIChat({ onClose, embedded = false, appSettings = {}, up
     await sendQuestion(input.trim(), { fromVoice: false })
   }
 
+  async function handleRerunMessage(messageId) {
+    const message = messagesRef.current.find((item) => item.id === messageId)
+    if (!message?.text || loadingRef.current) return
+    await sendQuestion(message.text, { fromVoice: false })
+  }
+
+  function handleReadMessage(messageId) {
+    const message = messagesRef.current.find((item) => item.id === messageId)
+    if (!message?.text) return
+    if (speakingMessageId === messageId || speaking) {
+      stopSpeaking()
+      return
+    }
+    setSpeakingMessageId(messageId)
+    void speakReply(message.text, { force: true })
+  }
+
+  function MessageActionButton({
+    children,
+    label,
+    onClick,
+    disabled = false,
+    tone = 'neutral',
+  }) {
+  const toneClasses = {
+      neutral: 'border-[#1E2433] text-[#8892A4] bg-[#0C1017] hover:text-[#E8ECF4] hover:border-[#2A3244]',
+      blue: 'border-[#3B82F6]/30 text-[#93C5FD] bg-[#3B82F6]/10 hover:bg-[#3B82F6]/20',
+      yellow: 'border-[#FFD166]/30 text-[#FFD166] bg-[#FFD166]/10 hover:bg-[#FFD166]/20',
+      red: 'border-[#FF4D4D]/30 text-[#FF8080] bg-[#FF4D4D]/10 hover:bg-[#FF4D4D]/20',
+      teal: 'border-[#00F5D4]/25 text-[#8FFFEF] bg-[#00F5D4]/8 hover:bg-[#00F5D4]/14',
+    }
+
+    return (
+      <button
+        onClick={onClick}
+        disabled={disabled}
+        aria-label={label}
+        title={label}
+        className={`group/action relative grid h-7 w-7 shrink-0 place-items-center rounded-lg border p-0 text-[10px] font-mono leading-none transition-[background-color,border-color,color,opacity,box-shadow,transform] duration-150 hover:-translate-y-0.5 disabled:cursor-not-allowed disabled:opacity-50 [&>svg]:block [&>svg]:shrink-0 ${toneClasses[tone] || toneClasses.neutral}`}
+      >
+        {children}
+        <span className="pointer-events-none absolute bottom-full left-1/2 z-[150] mb-1.5 -translate-x-1/2 translate-y-1 rounded-lg border border-[#1E2433] bg-[#0B1018]/98 px-2 py-1 text-[10px] text-[#D8E2F1] opacity-0 shadow-[0_12px_28px_rgba(0,0,0,0.32)] backdrop-blur-xl transition-[opacity,transform] duration-150 group-hover/action:translate-y-0 group-hover/action:opacity-100">
+          {label}
+        </span>
+      </button>
+    )
+  }
+
   async function handleRun(issueSignature, action) {
     await executeAssistantAction(issueSignature, action)
   }
@@ -1513,16 +1806,21 @@ export default function AIChat({ onClose, embedded = false, appSettings = {}, up
     const target = messages[index]
     const deleteIds = new Set([messageId])
     const nextMessage = messages[index + 1]
+    const previousMessage = messages[index - 1]
 
     if (target.role === 'user' && nextMessage?.role === 'assistant' && nextMessage.issueText === target.text) {
       deleteIds.add(nextMessage.id)
+    }
+
+    if (target.role === 'assistant' && previousMessage?.role === 'user' && target.issueText === previousMessage.text) {
+      deleteIds.add(previousMessage.id)
     }
 
     setMessages((prev) => {
       const filtered = prev.filter((message) => !deleteIds.has(message.id))
       return filtered.length > 0 ? filtered : defaultMessages()
     })
-    showNotification('Removed that chat message.')
+    showNotification(deleteIds.size > 1 ? 'Removed that prompt and response.' : 'Removed that chat message.')
   }
 
   async function handleCopyMessage(messageId) {
@@ -1538,6 +1836,14 @@ export default function AIChat({ onClose, embedded = false, appSettings = {}, up
     } catch {
       showNotification('Clipboard copy is not available here.', 'error')
     }
+  }
+
+  function handleClearAllChat() {
+    stopSpeaking()
+    clearVoiceSendTimer()
+    setMessages(defaultMessages())
+    setInput('')
+    showNotification('Cleared the chat thread.')
   }
 
   async function handleToggleLiveMode() {
@@ -1576,14 +1882,24 @@ export default function AIChat({ onClose, embedded = false, appSettings = {}, up
       ? effectiveVoiceMode === 'backend'
         ? 'Press the mic to talk, or type. Shared screen frames are used when you send...'
         : 'Speak or type. Shared screen frames are used when you send...'
-      : 'Describe the issue or task on this PC...'
+      : inputFocused
+        ? 'Describe the issue or task on this PC...'
+        : ''
+  const showAnimatedPlaceholder = !inputFocused && !input.trim() && !listening && !voiceBusy && !liveMode
   const liveVisualActive = listening || speaking || voiceBusy
   const voiceButtonDisabled = loading || voiceBusy || effectiveVoiceMode === 'none'
-  const voiceReplyCapable = ttsSupported || openAiVoiceAvailable
+  const selectedVoiceEngineStatus = voiceEngineStatusMap[selectedVoiceEngine] || null
+  const autoVoiceEngineReady = Object.entries(voiceEngineStatusMap)
+    .some(([engine, status]) => engine !== 'auto' && engine !== 'browser' && Boolean(status?.available))
+  const voiceReplyCapable = ttsSupported
+    || Boolean(selectedVoiceEngineStatus?.available)
+    || (selectedVoiceEngine === 'auto' && autoVoiceEngineReady)
   const providerLabel = activeAssistantProvider === 'openai'
     ? 'OpenAI'
     : activeAssistantProvider === 'gemini'
       ? 'Gemini'
+      : activeAssistantProvider === 'online_db'
+        ? 'Online DB'
       : activeAssistantProvider === 'auto'
         ? 'Auto'
         : 'Local'
@@ -1610,6 +1926,15 @@ export default function AIChat({ onClose, embedded = false, appSettings = {}, up
       border: 'rgba(0, 245, 212, 0.22)',
       background: 'rgba(0, 245, 212, 0.08)',
       status: availableProviders.gemini,
+    },
+    {
+      key: 'online_db',
+      label: 'Online DB',
+      summary: 'free web knowledge',
+      accent: 'rgba(56, 189, 248, 0.92)',
+      border: 'rgba(56, 189, 248, 0.22)',
+      background: 'rgba(56, 189, 248, 0.08)',
+      status: availableProviders.online_db,
     },
     {
       key: 'local',
@@ -1646,19 +1971,22 @@ export default function AIChat({ onClose, embedded = false, appSettings = {}, up
   const shellClasses = embedded
     ? 'flex min-h-0 flex-1 flex-col overflow-hidden rounded-[30px] border border-[#1A2432] bg-[linear-gradient(180deg,rgba(14,18,26,0.98),rgba(9,12,18,0.98))] shadow-[0_24px_80px_rgba(0,0,0,0.32)] animate-slide-up'
     : 'flex h-full w-[440px] min-w-[440px] flex-col border-l border-[#1E2433] bg-[#0F1117] animate-slide-up'
-  const shellHeaderWidth = embedded ? 'mx-auto w-full max-w-[980px]' : ''
-  const messagesWidth = embedded ? 'mx-auto w-full max-w-[980px] space-y-5' : 'space-y-4'
-  const composerWidth = embedded ? 'mx-auto w-full max-w-[980px]' : ''
+  const shellHeaderWidth = embedded ? 'mx-auto w-full max-w-[1088px]' : ''
+  const messagesWidth = embedded ? 'mx-auto w-full max-w-[1088px] space-y-5' : 'space-y-4'
+  const composerWidth = embedded ? 'mx-auto w-full max-w-[1088px]' : ''
   const assistantHeadline = embedded ? 'Ctrl + You Chat' : 'Ctrl + You Assistant'
   const assistantSubtext = selectedProviderStatus?.available
     ? activeAssistantProvider === 'local'
       ? 'Local mode is ready for safe commands and fix flows.'
+      : activeAssistantProvider === 'online_db'
+        ? 'Online DB mode is ready for free web knowledge and live search actions.'
       : `${selectedProviderStatus.model} ready via ${providerLabel}`
     : (selectedProviderStatus?.message || assistantStatus.message)
   const modelOptions = [
     { value: 'auto', label: 'Auto' },
     { value: 'openai', label: availableProviders.openai?.model || 'OpenAI' },
     { value: 'gemini', label: availableProviders.gemini?.model || 'Gemini' },
+    { value: 'online_db', label: availableProviders.online_db?.model || 'Online DB' },
     { value: 'local', label: 'Local' },
   ]
 
@@ -1667,7 +1995,7 @@ export default function AIChat({ onClose, embedded = false, appSettings = {}, up
       <div className={`border-b border-[#1E2433] ${embedded ? 'bg-[#0A0F16]/70 backdrop-blur-sm' : ''}`}>
         <div className={`${shellHeaderWidth} flex items-center justify-between gap-3 px-4 py-3`}>
           <div className="flex min-w-0 items-center gap-3">
-          <div className={`assistant-live-orb ${liveVisualActive ? 'live-active' : ''}`} />
+          <ProviderHeaderOrb provider={activeAssistantProvider} active={liveVisualActive} />
           <div className="min-w-0">
             <div className="text-sm font-display font-semibold text-[#E8ECF4]">{assistantHeadline}</div>
             <div className="text-[10px] font-mono text-[#4A5568] truncate">
@@ -1675,11 +2003,45 @@ export default function AIChat({ onClose, embedded = false, appSettings = {}, up
             </div>
           </div>
         </div>
-        {onClose && (
-          <button onClick={onClose} className="text-[#4A5568] hover:text-[#E8ECF4] transition-colors">
-            <X size={15} />
+        <div className="flex items-center gap-2">
+          <button
+            onClick={() => {
+              const next = !voiceRepliesEnabled
+              setVoiceRepliesEnabled(next)
+              voiceRepliesEnabledRef.current = next
+              if (!next) {
+                stopSpeaking()
+              }
+            }}
+            disabled={!voiceReplyCapable}
+            className={`group/header-action inline-flex h-9 w-9 items-center justify-center gap-2 overflow-hidden rounded-xl border text-[11px] font-mono leading-none transition-[width,border-color,background-color,color,box-shadow] duration-200 hover:w-[152px] disabled:cursor-not-allowed disabled:opacity-40 [&>svg]:block ${
+              voiceRepliesEnabled
+                ? 'border-[#3B82F6]/30 bg-[#3B82F6]/10 text-[#93C5FD] hover:bg-[#3B82F6]/16'
+                : 'border-[#1E2433] bg-[#10141D] text-[#8892A4] hover:border-[#3B82F6]/30 hover:text-[#E8ECF4]'
+            }`}
+            title={voiceRepliesEnabled ? 'Voice replies on' : 'Voice replies off'}
+          >
+            {voiceRepliesEnabled ? <Volume2 size={13} className="shrink-0" /> : <VolumeX size={13} className="shrink-0" />}
+            <span className="max-w-0 overflow-hidden whitespace-nowrap text-left opacity-0 transition-[max-width,opacity] duration-200 group-hover/header-action:max-w-[112px] group-hover/header-action:opacity-100">
+              Voice replies
+            </span>
           </button>
-        )}
+          <button
+            onClick={handleClearAllChat}
+            className="group/header-action inline-flex h-9 w-9 items-center justify-center gap-2 overflow-hidden rounded-xl border border-[#1E2433] bg-[#10141D] text-[11px] font-mono leading-none text-[#8892A4] transition-[width,border-color,background-color,color,box-shadow] duration-200 hover:w-[136px] hover:border-[#FF4D4D]/35 hover:bg-[#FF4D4D]/10 hover:text-[#FFA3A3] hover:shadow-[0_0_18px_rgba(255,77,77,0.12)] [&>svg]:block"
+            title="Clear all chat messages"
+          >
+            <Trash2 size={13} className="shrink-0" />
+            <span className="max-w-0 overflow-hidden whitespace-nowrap text-left opacity-0 transition-[max-width,opacity] duration-200 group-hover/header-action:max-w-[92px] group-hover/header-action:opacity-100">
+              Clear chat
+            </span>
+          </button>
+          {onClose && (
+            <button onClick={onClose} className="text-[#4A5568] hover:text-[#E8ECF4] transition-colors">
+              <X size={15} />
+            </button>
+          )}
+        </div>
         </div>
       </div>
 
@@ -1708,6 +2070,7 @@ export default function AIChat({ onClose, embedded = false, appSettings = {}, up
                   <option value="auto" className="bg-[#121722] text-[#E8ECF4]">Auto</option>
                   <option value="openai" className="bg-[#121722] text-[#E8ECF4]">OpenAI</option>
                   <option value="gemini" className="bg-[#121722] text-[#E8ECF4]">Gemini</option>
+                  <option value="online_db" className="bg-[#121722] text-[#E8ECF4]">Online DB</option>
                   <option value="local" className="bg-[#121722] text-[#E8ECF4]">Local</option>
                 </select>
               </label>
@@ -1726,7 +2089,7 @@ export default function AIChat({ onClose, embedded = false, appSettings = {}, up
             <span className={`px-2 py-1 rounded-full border ${liveMode ? 'border-[#06D6A0]/30 bg-[#06D6A0]/10 text-[#06D6A0]' : 'border-[#1E2433] text-[#4A5568]'}`}>
               {liveMode ? 'live on' : 'live off'}
             </span>
-            <span className={`px-2 py-1 rounded-full border ${activeAssistantProvider === 'openai' ? 'border-[#3B82F6]/30 bg-[#3B82F6]/10 text-[#93C5FD]' : activeAssistantProvider === 'gemini' ? 'border-[#00F5D4]/30 bg-[#00F5D4]/10 text-[#B7FFF5]' : 'border-[#FFD166]/30 bg-[#FFD166]/10 text-[#FFD166]'}`}>
+            <span className={`px-2 py-1 rounded-full border ${activeAssistantProvider === 'openai' ? 'border-[#3B82F6]/30 bg-[#3B82F6]/10 text-[#93C5FD]' : activeAssistantProvider === 'gemini' ? 'border-[#00F5D4]/30 bg-[#00F5D4]/10 text-[#B7FFF5]' : activeAssistantProvider === 'online_db' ? 'border-[#38BDF8]/30 bg-[#38BDF8]/10 text-[#7DD3FC]' : 'border-[#FFD166]/30 bg-[#FFD166]/10 text-[#FFD166]'}`}>
               {providerLabel}
             </span>
             <span className={`px-2 py-1 rounded-full border ${effectiveVoiceMode === 'none' ? 'border-[#FF4D4D]/20 text-[#FF8080]' : 'border-[#1E2433] text-[#8892A4]'}`}>
@@ -1818,33 +2181,46 @@ export default function AIChat({ onClose, embedded = false, appSettings = {}, up
 
       <div className="flex-1 overflow-y-auto px-4 py-5">
         <div className={messagesWidth}>
-        {messages.map((message) => (
+        {messages.map((message, messageIndex) => {
+          const isPinnedIntroMessage = messageIndex === 0
+            && message.role === 'assistant'
+            && message.provider === 'local'
+            && (
+              message.issueSignature === 'assistant_overview'
+              || message.issueSignature === 'general_support'
+              || String(message.text || '').startsWith('Tell me what is wrong or what you want the PC to do.')
+            )
+
+          return (
           <div key={message.id} className={`flex gap-2 ${message.role === 'user' ? 'justify-end' : ''}`}>
             {message.role !== 'user' && (
-              <div className="w-6 h-6 rounded bg-[#00F5D4]/10 border border-[#00F5D4]/20 flex-shrink-0 flex items-center justify-center mt-0.5">
-                <Bot size={12} className="text-[#00F5D4]" />
-              </div>
+              <AssistantAvatar provider={message.provider} />
             )}
 
-            <div className={`max-w-[90%] rounded-lg px-3 py-2 text-xs leading-relaxed font-body ${message.role === 'assistant'
+            <div className={`relative max-w-[90%] rounded-lg px-3 py-2 text-xs leading-relaxed font-body ${message.role === 'assistant'
               ? 'bg-[#161A24] border border-[#1E2433] text-[#E8ECF4]'
               : 'bg-[#3B82F6]/10 border border-[#3B82F6]/20 text-[#E8ECF4] text-right'
-            }`}
+            } ${message.role === 'assistant' && !isPinnedIntroMessage ? 'min-h-[104px] pb-12 pr-12' : ''}`}
             >
-              <div>{message.text}</div>
-
-              {message.provider && message.role === 'assistant' && (
-                <div className="mt-2 text-[10px] font-mono text-[#4A5568] uppercase tracking-widest">
-                  {message.provider}
+              {!isPinnedIntroMessage && message.role === 'assistant' && (
+                <div className="absolute right-2 top-2">
+                  <MessageActionButton
+                    label="Copy"
+                    onClick={() => handleCopyMessage(message.id)}
+                  >
+                    <Copy size={12} />
+                  </MessageActionButton>
                 </div>
               )}
+
+              <MessageFormattedText text={message.text} />
 
               {message.manualSteps?.length > 0 && (
                 <div className="mt-3 space-y-1.5">
                   {message.manualSteps.map((step, stepIndex) => (
                     <div key={`${message.id}-step-${stepIndex}`} className="text-[11px] text-[#8892A4] flex gap-2">
                       <span className="text-[#00F5D4]">-</span>
-                      <span>{step}</span>
+                      <MessageFormattedText text={step} inline className="flex-1 min-w-0" />
                     </div>
                   ))}
                 </div>
@@ -1867,61 +2243,70 @@ export default function AIChat({ onClose, embedded = false, appSettings = {}, up
                 </div>
               )}
 
-              <div className={`mt-3 flex items-center gap-2 flex-wrap ${message.role === 'user' ? 'justify-end' : ''}`}>
-                <button
-                  onClick={() => handleCopyMessage(message.id)}
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[#1E2433] text-[#8892A4] bg-[#0C1017] text-[10px] font-mono hover:text-[#E8ECF4] hover:border-[#2A3244] transition-colors"
-                >
-                  <Copy size={11} /> Copy
-                </button>
-
-                {message.role === 'user' && (
-                  <>
-                    <button
-                      onClick={() => handleEditMessage(message.id)}
-                      className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[#3B82F6]/30 text-[#93C5FD] bg-[#3B82F6]/10 text-[10px] font-mono hover:bg-[#3B82F6]/20 transition-colors"
-                    >
-                      <Pencil size={11} /> Edit
-                    </button>
-                    <button
-                      onClick={() => handleDeleteMessage(message.id)}
-                      className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[#FF4D4D]/30 text-[#FF8080] bg-[#FF4D4D]/10 text-[10px] font-mono hover:bg-[#FF4D4D]/20 transition-colors"
-                    >
-                      <Trash2 size={11} /> Remove
-                    </button>
-                  </>
-                )}
-
-                {message.role === 'assistant' && (
-                  <>
-                    {message.issueText && (
-                      <button
-                        onClick={() => handleResponseDislike(message.id)}
-                        disabled={message.responseFeedbackGiven}
-                        className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[#FFD166]/30 text-[#FFD166] bg-[#FFD166]/10 text-[10px] font-mono hover:bg-[#FFD166]/20 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+              {!isPinnedIntroMessage && (
+                <div className={`mt-3 flex items-center gap-2 flex-wrap ${message.role === 'user' ? 'justify-end' : 'justify-between'} ${message.role === 'assistant' ? 'absolute bottom-2 left-3 right-3' : ''}`}>
+                  {message.role === 'user' && (
+                    <>
+                      <MessageActionButton
+                        label="Rerun"
+                        onClick={() => handleRerunMessage(message.id)}
+                        disabled={loading}
+                        tone="teal"
                       >
-                        <ThumbsDown size={11} />
-                        {message.responseFeedbackGiven ? 'Feedback saved' : "Didn't like this response"}
-                      </button>
-                    )}
-                    <button
-                      onClick={() => handleDeleteMessage(message.id)}
-                      className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[#FF4D4D]/30 text-[#FF8080] bg-[#FF4D4D]/10 text-[10px] font-mono hover:bg-[#FF4D4D]/20 transition-colors"
-                    >
-                      <Trash2 size={11} /> Remove
-                    </button>
-                  </>
-                )}
-              </div>
+                        <RotateCcw size={12} />
+                      </MessageActionButton>
+                      <MessageActionButton
+                        label="Edit"
+                        onClick={() => handleEditMessage(message.id)}
+                        tone="blue"
+                      >
+                        <Pencil size={12} />
+                      </MessageActionButton>
+                    </>
+                  )}
+
+                  {message.role === 'assistant' && (
+                    <>
+                      <div className="flex items-center gap-2">
+                        <MessageActionButton
+                          label={speakingMessageId === message.id || speaking ? 'Stop voice' : 'Read aloud'}
+                          onClick={() => handleReadMessage(message.id)}
+                          tone="blue"
+                        >
+                          {speakingMessageId === message.id || speaking ? <VolumeX size={12} /> : <Volume2 size={12} />}
+                        </MessageActionButton>
+                      </div>
+                      <div className="ml-auto flex items-center gap-2">
+                        {message.issueText && (
+                          <MessageActionButton
+                            label={message.responseFeedbackGiven ? 'Feedback saved' : "Didn't like this response"}
+                            onClick={() => handleResponseDislike(message.id)}
+                            disabled={message.responseFeedbackGiven}
+                            tone="yellow"
+                          >
+                            <ThumbsDown size={12} />
+                          </MessageActionButton>
+                        )}
+                        <MessageActionButton
+                          label="Remove"
+                          onClick={() => handleDeleteMessage(message.id)}
+                          tone="red"
+                        >
+                          <Trash2 size={12} />
+                        </MessageActionButton>
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
             </div>
 
             {message.role === 'user' && (
-              <div className="w-6 h-6 rounded bg-[#3B82F6]/10 border border-[#3B82F6]/20 flex-shrink-0 flex items-center justify-center mt-0.5">
-                <User size={12} className="text-[#3B82F6]" />
-              </div>
+              <UserAvatar avatarDataUrl={avatarDataUrl} />
             )}
           </div>
-        ))}
+          )
+        })}
 
         {loading && (
           <div className="flex gap-2">
@@ -1939,63 +2324,11 @@ export default function AIChat({ onClose, embedded = false, appSettings = {}, up
 
       <div className={`border-t border-[#1E2433] space-y-2 bg-[#0A0F16]/78 p-3 ${embedded ? 'backdrop-blur-sm' : ''}`}>
         <div className={composerWidth}>
-        <div className="text-[10px] text-[#4A5568] font-mono">Examples: dll missing, no internet, java path issue, slow startup, camera not working, play Chanel on Apple Music</div>
         {composerHint && (
           <div className="voice-composer-status">
             {composerHint}
           </div>
         )}
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            onClick={handleToggleLiveMode}
-            className={`inline-flex items-center justify-center gap-2 px-3 py-2 rounded-xl border text-[11px] font-mono transition-colors ${
-              liveMode
-                ? 'border-[#06D6A0]/30 bg-[#06D6A0]/10 text-[#06D6A0]'
-                : 'border-[#1E2433] bg-[#121722] text-[#8892A4] hover:border-[#00F5D4]/30 hover:text-[#E8ECF4]'
-            }`}
-          >
-            <Sparkles size={12} />
-            {liveMode ? 'Go Live On' : 'Go Live'}
-          </button>
-
-          <button
-            onClick={() => {
-              const next = !voiceRepliesEnabled
-              setVoiceRepliesEnabled(next)
-              voiceRepliesEnabledRef.current = next
-              if (!next) {
-                stopSpeaking()
-              }
-            }}
-            disabled={!voiceReplyCapable}
-            className={`inline-flex items-center justify-center gap-2 px-3 py-2 rounded-xl border text-[11px] font-mono transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
-              voiceRepliesEnabled
-                ? 'border-[#3B82F6]/30 bg-[#3B82F6]/10 text-[#93C5FD]'
-                : 'border-[#1E2433] bg-[#121722] text-[#8892A4] hover:border-[#3B82F6]/30 hover:text-[#E8ECF4]'
-            }`}
-          >
-            {voiceRepliesEnabled ? <Volume2 size={12} /> : <VolumeX size={12} />}
-            Voice Replies
-          </button>
-
-          <button
-            onClick={() => {
-              if (screenSharing) {
-                stopScreenShare()
-              } else {
-                void startScreenShare()
-              }
-            }}
-            className={`inline-flex items-center justify-center gap-2 px-3 py-2 rounded-xl border text-[11px] font-mono transition-colors ${
-              screenSharing
-                ? 'border-[#A855F7]/30 bg-[#A855F7]/10 text-[#D8B4FE]'
-                : 'border-[#1E2433] bg-[#121722] text-[#8892A4] hover:border-[#A855F7]/30 hover:text-[#E8ECF4]'
-            }`}
-          >
-            <Monitor size={12} />
-            {screenSharing ? 'Stop Share' : 'Share Screen'}
-          </button>
-        </div>
         <div className={`voice-composer-shell ${liveVisualActive ? 'voice-active' : ''} ${listening ? 'voice-listening' : ''} ${speaking ? 'voice-speaking' : ''}`}>
           <label className="assistant-model-select">
             <span className="assistant-model-label">Model</span>
@@ -2013,20 +2346,63 @@ export default function AIChat({ onClose, embedded = false, appSettings = {}, up
             </select>
           </label>
 
-          <input
-            type="text"
-            value={input}
-            onChange={(event) => {
-              if (voiceSendTimerRef.current) {
-                clearVoiceSendTimer()
-                setLiveStatus('Voice draft captured in the input. Edit it or press send when ready.')
+          <div className="relative min-w-0 flex-1">
+            {showAnimatedPlaceholder && (
+              <div className="pointer-events-none absolute inset-y-0 left-1 right-2 flex items-center overflow-hidden text-sm text-[#4A5568]">
+                <span key={exampleIndex} className="composer-example-cycle">
+                  Try: {COMPOSER_EXAMPLES[exampleIndex]}
+                </span>
+              </div>
+            )}
+            <input
+              type="text"
+              value={input}
+              onFocus={() => setInputFocused(true)}
+              onBlur={() => setInputFocused(false)}
+              onChange={(event) => {
+                if (voiceSendTimerRef.current) {
+                  clearVoiceSendTimer()
+                  setLiveStatus('Voice draft captured in the input. Edit it or press send when ready.')
+                }
+                setInput(event.target.value)
+              }}
+              onKeyDown={(event) => event.key === 'Enter' && handleSend()}
+              placeholder={inputPlaceholder}
+              className="relative z-[2] w-full min-w-0 bg-transparent px-1 py-2.5 text-sm font-body text-[#E8ECF4] placeholder-[#4A5568] outline-none"
+            />
+          </div>
+
+          <button
+            onClick={handleToggleLiveMode}
+            className={`h-10 rounded-xl border flex items-center justify-center gap-2 text-[11px] font-mono leading-none transition-[width,border-color,background-color,color] duration-200 ${
+              liveMode
+                ? 'w-[100px] bg-[#06D6A0]/10 border-[#06D6A0]/30 text-[#06D6A0]'
+                : 'w-10 bg-[#121722] border-[#1E2433] text-[#8892A4] hover:border-[#00F5D4]/30 hover:text-[#00F5D4]'
+            }`}
+            title={liveMode ? 'Turn Go Live off' : 'Turn Go Live on'}
+          >
+            <Sparkles size={13} className="shrink-0" />
+            {liveMode && <span className="whitespace-nowrap">Live On</span>}
+          </button>
+
+          <button
+            onClick={() => {
+              if (screenSharing) {
+                stopScreenShare()
+              } else {
+                void startScreenShare()
               }
-              setInput(event.target.value)
             }}
-            onKeyDown={(event) => event.key === 'Enter' && handleSend()}
-            placeholder={inputPlaceholder}
-            className="flex-1 min-w-0 bg-transparent px-1 py-2.5 text-sm font-body text-[#E8ECF4] placeholder-[#4A5568] outline-none"
-          />
+            className={`h-10 rounded-xl border flex items-center justify-center gap-2 text-[11px] font-mono leading-none transition-[width,border-color,background-color,color] duration-200 ${
+              screenSharing
+                ? 'w-[108px] bg-[#A855F7]/10 border-[#A855F7]/30 text-[#D8B4FE]'
+                : 'w-10 bg-[#121722] border-[#1E2433] text-[#8892A4] hover:border-[#A855F7]/30 hover:text-[#D8B4FE]'
+            }`}
+            title={screenSharing ? 'Stop screen sharing' : 'Share screen'}
+          >
+            <Monitor size={13} className="shrink-0" />
+            {screenSharing && <span className="whitespace-nowrap">Stop Share</span>}
+          </button>
 
           <button
             onClick={() => {
@@ -2037,11 +2413,12 @@ export default function AIChat({ onClose, embedded = false, appSettings = {}, up
               }
             }}
             disabled={voiceButtonDisabled}
-            className={`w-10 h-10 rounded-xl border flex items-center justify-center transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
+            className={`voice-mic-button w-10 h-10 rounded-xl border flex items-center justify-center transition-[border-color,background-color,color,box-shadow,transform] disabled:opacity-40 disabled:cursor-not-allowed ${
               listening
-                ? 'bg-[#FF4D4D]/10 border-[#FF4D4D]/30 text-[#FF8080]'
+                ? 'mic-listening bg-[#00F5D4]/10 border-[#00F5D4]/40 text-[#9FFFF3]'
                 : 'bg-[#121722] border-[#1E2433] text-[#8892A4] hover:border-[#00F5D4]/30 hover:text-[#00F5D4]'
             }`}
+            style={{ '--mic-level': listening ? Math.max(0.08, Math.min(1, micLevel || 0)) : 0 }}
             title={effectiveVoiceMode === 'backend' ? 'Start voice input with automatic pause detection' : 'Start voice input'}
           >
             {voiceBusy ? <Loader2 size={13} className="animate-spin" /> : listening ? <MicOff size={13} /> : <Mic size={13} />}

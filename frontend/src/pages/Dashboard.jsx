@@ -34,17 +34,19 @@ function readCachedDashboard() {
 
 function MetricBar({ label, value, icon: Icon, color, loading = false, subtitle = '' }) {
   return (
-    <div className="card p-4 flex flex-col gap-3">
+    <div className="rounded-2xl border border-[#1D2532]/80 bg-[#101620]/75 p-3.5 flex flex-col gap-3 shadow-[0_18px_48px_rgba(0,0,0,0.14)]">
       <div className="flex items-center justify-between">
-        <div className="flex items-center gap-2 text-xs text-[#8892A4] font-mono">
-          <Icon size={12} style={{ color }} />
+        <div className="flex items-center gap-2 text-[11px] text-[#A3ADBC]">
+          <span className="flex h-6 w-6 items-center justify-center rounded-full bg-[#18202C]">
+            <Icon size={12} style={{ color }} />
+          </span>
           {label}
         </div>
-        <span className="text-sm font-bold font-mono" style={{ color }}>
+        <span className="text-sm font-semibold font-mono text-[#F4F7FB]">
           {loading ? '...' : `${value}%`}
         </span>
       </div>
-      <div className="h-1.5 bg-[#1E2433] rounded-full overflow-hidden">
+      <div className="h-1.5 bg-[#1B2330] rounded-full overflow-hidden">
         {loading ? (
           <div
             className="h-full rounded-full animate-pulse"
@@ -58,11 +60,11 @@ function MetricBar({ label, value, icon: Icon, color, loading = false, subtitle 
         ) : (
           <div
             className="h-full rounded-full transition-all duration-700"
-            style={{ width: `${value}%`, background: color, boxShadow: `0 0 8px ${color}60` }}
+            style={{ width: `${value}%`, background: `linear-gradient(90deg, ${color}88, ${color})` }}
           />
         )}
       </div>
-      <div className="text-[10px] font-mono text-[#4A5568] min-h-[14px]">
+      <div className="text-[10px] text-[#5D6878] min-h-[14px]">
         {loading ? 'Syncing this signal...' : subtitle}
       </div>
     </div>
@@ -71,17 +73,26 @@ function MetricBar({ label, value, icon: Icon, color, loading = false, subtitle 
 
 function StatCard({ label, value, sub, icon: Icon, color }) {
   return (
-    <div className="card p-4">
-      <div className="flex items-start justify-between">
-        <div>
-          <div className="text-2xl font-bold font-mono" style={{ color }}>{value}</div>
-          <div className="text-xs text-[#8892A4] mt-1">{label}</div>
-          {sub && <div className="text-[10px] text-[#4A5568] font-mono mt-0.5">{sub}</div>}
-        </div>
-        <div className="w-8 h-8 rounded-lg flex items-center justify-center" style={{ background: `${color}15`, border: `1px solid ${color}30` }}>
+    <div className="group min-w-0 border-b border-[#1E2433]/70 px-4 py-3.5 last:border-b-0 sm:border-b-0 sm:border-r sm:last:border-r-0">
+      <div className="flex items-center gap-3">
+        <div className="flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-xl border border-[#263244] bg-[#151C27] transition-colors group-hover:border-[#324155]">
           <Icon size={15} style={{ color }} />
         </div>
+        <div className="min-w-0">
+          <div className="text-xl font-semibold tracking-[-0.03em] text-[#F4F7FB]">{value}</div>
+          <div className="mt-0.5 truncate text-xs text-[#A3ADBC]">{label}</div>
+          {sub && <div className="mt-0.5 truncate text-[10px] text-[#596577]">{sub}</div>}
+        </div>
       </div>
+    </div>
+  )
+}
+
+function SectionLabel({ children, right }) {
+  return (
+    <div className="mb-2.5 flex items-center justify-between gap-3">
+      <div className="text-[10px] font-mono uppercase tracking-[0.24em] text-[#596577]">{children}</div>
+      {right}
     </div>
   )
 }
@@ -167,6 +178,8 @@ export default function Dashboard() {
     ? assistantPreference === 'local'
       ? 'local mode ready'
       : 'local fallback ready'
+    : assistantStatus.provider === 'online_db'
+      ? 'online db ready'
     : `${assistantStatus.provider} connected`
   const showMetricWarmup = loading && !dashboard
   const hasCachedDashboard = Boolean(dashboard)
@@ -235,20 +248,19 @@ export default function Dashboard() {
   }
 
   return (
-    <div className="space-y-6 animate-fade-in">
-      <div className="flex items-center justify-between gap-4 flex-wrap">
+    <div className="flex min-h-full flex-col gap-4 animate-fade-in xl:h-full xl:min-h-0">
+      <div className="flex shrink-0 items-center justify-between gap-4 flex-wrap">
         <div>
-          <div className="text-xs font-mono text-[#00F5D4] mb-1">// CTRL + YOU OVERVIEW</div>
-          <h2 className="text-xl font-display font-bold text-[#E8ECF4]">
-            AI desktop troubleshooter, ready when you are
+          <h2 className="text-2xl font-display font-semibold tracking-[-0.03em] text-[#F4F7FB]">
+            AI desktop troubleshooter
           </h2>
-          <p className="text-sm text-[#8892A4]">
+          <p className="mt-1 text-sm text-[#8892A4]">
             {summary.total_analyzed} analyses stored | {summary.critical_count} urgent issues | {assistantSummary}
           </p>
         </div>
-        <div className="text-right">
-          <div className="text-xs font-mono text-[#4A5568]">BACKEND UPTIME</div>
-          <div className="text-sm font-mono text-[#06D6A0]">{summary.uptime}</div>
+        <div className="rounded-2xl border border-[#1E2433] bg-[#10141D]/80 px-4 py-2.5 text-right shadow-[0_18px_45px_rgba(0,0,0,0.18)]">
+          <div className="text-[10px] font-mono uppercase tracking-[0.22em] text-[#4A5568]">Backend uptime</div>
+          <div className="mt-1 text-sm font-mono text-[#B7FFF5]">{summary.uptime}</div>
           <div className="mt-1 text-[10px] font-mono text-[#4A5568]">
             {refreshing ? 'refreshing now...' : `updated ${secondsSinceUpdate}s ago`}
           </div>
@@ -261,28 +273,31 @@ export default function Dashboard() {
         </div>
       )}
 
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+      <div className="grid shrink-0 overflow-hidden rounded-3xl border border-[#1E2433] bg-gradient-to-br from-[#111823] via-[#101620] to-[#0C1017] shadow-[0_26px_80px_rgba(0,0,0,0.2)] sm:grid-cols-2 lg:grid-cols-4">
         <StatCard label="Issues Analyzed" value={summary.total_analyzed} sub="saved diagnoses" icon={Search} color="#00F5D4" />
         <StatCard label="Critical Issues" value={summary.critical_count} sub="needs attention" icon={AlertCircle} color="#FF4D4D" />
         <StatCard label="Fix Runs" value={summary.fixes_applied} sub="guided / recorded" icon={CheckCircle2} color="#06D6A0" />
         <StatCard label="Avg. Plan Time" value={`${summary.avg_fix_time_seconds || 0}s`} sub="estimated sequence" icon={Clock} color="#3B82F6" />
       </div>
 
-      <div>
-        <div className="flex items-center justify-between mb-3">
-          <div className="text-[10px] font-mono text-[#4A5568] tracking-widest">LIVE METRICS</div>
-          <div className="flex items-center gap-2">
+      <div className="shrink-0">
+        <SectionLabel
+          right={(
+            <div className="flex items-center gap-2">
             {(loading || refreshing) && <RefreshCw size={12} className="text-[#4A5568] animate-spin" />}
             {(loading || refreshing) && (
               <span className="text-[10px] font-mono text-[#4A5568]">
                 {loading && !hasCachedDashboard ? 'Warming up live signals...' : 'Refreshing live signals...'}
               </span>
             )}
-          </div>
-        </div>
+            </div>
+          )}
+        >
+          Live metrics
+        </SectionLabel>
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
           <MetricBar
-            label="CPU USAGE"
+            label="CPU usage"
             value={displayMetrics.cpu}
             icon={Cpu}
             color="#00F5D4"
@@ -290,7 +305,7 @@ export default function Dashboard() {
             subtitle="Live processor load on this PC"
           />
           <MetricBar
-            label="MEMORY"
+            label="Memory"
             value={displayMetrics.memory}
             icon={HardDrive}
             color="#FFD166"
@@ -298,7 +313,7 @@ export default function Dashboard() {
             subtitle="Current physical RAM usage"
           />
           <MetricBar
-            label="RECENT ACTIVITY"
+            label="Recent activity"
             value={displayMetrics.activity}
             icon={Activity}
             color="#3B82F6"
@@ -308,57 +323,67 @@ export default function Dashboard() {
         </div>
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-        <div className="lg:col-span-2">
-          <div className="text-[10px] font-mono text-[#4A5568] tracking-widest mb-3">RECENT ISSUES</div>
-          <div className="card overflow-hidden">
+      <div className="grid min-h-[300px] grid-cols-1 gap-4 lg:grid-cols-3 xl:min-h-0 xl:flex-1">
+        <div className="flex min-h-0 flex-col lg:col-span-2">
+          <SectionLabel
+            right={<span className="text-[10px] text-[#596577]">{recent.length} visible</span>}
+          >
+            Recent issues
+          </SectionLabel>
+          <div className="card flex min-h-0 flex-1 flex-col overflow-hidden bg-[#111620]/90 shadow-[0_20px_60px_rgba(0,0,0,0.18)]">
             {recent.length === 0 ? (
-              <div className="p-8 text-center text-sm text-[#4A5568] font-mono">No analyses stored yet.</div>
+              <div className="p-8 text-center text-sm text-[#596577]">No analyses stored yet.</div>
             ) : (
-              recent.map((entry, index) => (
-                <div
-                  key={entry.id}
-                  className={`flex items-start gap-3 px-4 py-3 hover:bg-[#161A24] transition-colors cursor-pointer ${index < recent.length - 1 ? 'border-b border-[#1E2433]' : ''}`}
-                  onClick={() => resumeFromDashboard(entry)}
-                >
-                  <Activity size={13} className="text-[#4A5568] mt-0.5 flex-shrink-0" />
-                  <div className="flex-1 min-w-0">
-                    <div className="text-xs font-mono text-[#E8ECF4] truncate">{entry.errorMessage}</div>
-                    <div className="flex items-center gap-2 mt-1">
-                      <span className="text-[10px] text-[#4A5568] font-mono">
-                        {new Date(entry.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                      </span>
-                      <span className="text-[10px] text-[#4A5568]">|</span>
-                      <span className="text-[10px] text-[#8892A4]">{entry.language}</span>
+              <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain pr-1 lg:max-h-[292px] xl:max-h-none">
+                {recent.map((entry, index) => (
+                  <div
+                    key={entry.id}
+                    className={`flex items-start gap-3 px-4 py-2.5 hover:bg-[#171D28] transition-colors cursor-pointer ${index < recent.length - 1 ? 'border-b border-[#1E2433]/80' : ''}`}
+                    onClick={() => resumeFromDashboard(entry)}
+                  >
+                    <Activity size={13} className="text-[#4A5568] mt-0.5 flex-shrink-0" />
+                    <div className="flex-1 min-w-0">
+                      <div className="text-xs font-mono text-[#E8ECF4] truncate">{entry.errorMessage}</div>
+                      <div className="flex items-center gap-2 mt-1">
+                        <span className="text-[10px] text-[#4A5568] font-mono">
+                          {new Date(entry.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                        </span>
+                        <span className="text-[10px] text-[#4A5568]">|</span>
+                        <span className="text-[10px] text-[#8892A4]">{entry.language}</span>
+                      </div>
                     </div>
+                    <SeverityBadge severity={entry.severity} />
                   </div>
-                  <SeverityBadge severity={entry.severity} />
-                </div>
-              ))
+                ))}
+              </div>
             )}
           </div>
         </div>
 
-        <div>
-          <div className="text-[10px] font-mono text-[#4A5568] tracking-widest mb-3">QUICK ACTIONS</div>
-          <div className="space-y-2">
+        <div className="flex min-h-0 flex-col">
+          <SectionLabel>Quick actions</SectionLabel>
+          <div className="overflow-hidden rounded-3xl border border-[#1E2433] bg-[#101620]/85 shadow-[0_20px_60px_rgba(0,0,0,0.16)] xl:flex xl:min-h-0 xl:flex-1 xl:flex-col">
             {[
-              { label: 'Analyze New Issue', desc: 'Parse a Windows or install problem', to: '/analyzer', color: '#00F5D4', icon: Search },
-              { label: 'Review Guided Plan', desc: 'Resume the safest next sequence', to: '/autofix', color: '#06D6A0', icon: Wrench },
+              { label: 'Analyze New Issue', desc: 'Parse a Windows or install problem', to: '/analyzer', color: '#00F5D4', icon: Search, primary: true },
+              { label: 'Review Guided Plan', desc: 'Resume safest next sequence', to: '/autofix', color: '#06D6A0', icon: Wrench },
               { label: 'Inspect System State', desc: 'Open live machine details', to: '/system', color: '#3B82F6', icon: Sparkles },
-              { label: 'Optimize This PC', desc: 'Free junk space and review idle load', to: '/optimizer', color: '#FFD166', icon: Gauge },
-            ].map(({ label, desc, to, color, icon: Icon }) => (
+              { label: 'Optimize This PC', desc: 'Review junk space and idle load', to: '/optimizer', color: '#FFD166', icon: Gauge },
+            ].map(({ label, desc, to, color, icon: Icon, primary }, index) => (
               <button
                 key={to}
                 onClick={() => handleQuickAction(to)}
-                className="w-full card px-4 py-3 flex items-center gap-3 hover:border-[#2A3244] transition-all group text-left"
+                className={`group flex w-full items-center gap-3 text-left transition-all ${
+                  primary
+                    ? 'bg-gradient-to-br from-[#17232D] to-[#101620] px-4 py-3.5 hover:from-[#1A2A35] xl:flex-[1.2]'
+                    : `border-t border-[#1E2433]/80 px-4 py-2.5 hover:bg-[#151D28] xl:flex-1 ${index === 1 ? 'border-t-[#263244]' : ''}`
+                }`}
               >
-                <div className="w-7 h-7 rounded-lg flex items-center justify-center flex-shrink-0" style={{ background: `${color}15`, border: `1px solid ${color}30` }}>
+                <div className={`${primary ? 'h-9 w-9 rounded-2xl' : 'h-7 w-7 rounded-xl'} flex flex-shrink-0 items-center justify-center border bg-[#151C27]`} style={{ borderColor: `${color}30` }}>
                   <Icon size={13} style={{ color }} />
                 </div>
                 <div className="flex-1">
-                  <div className="text-xs font-medium text-[#E8ECF4]">{label}</div>
-                  <div className="text-[10px] text-[#4A5568]">{desc}</div>
+                  <div className={`${primary ? 'text-sm' : 'text-xs'} font-medium text-[#F4F7FB]`}>{label}</div>
+                  <div className="text-[10px] text-[#596577]">{desc}</div>
                 </div>
                 <ArrowRight size={13} className="text-[#4A5568] group-hover:text-[#8892A4] transition-colors" />
               </button>

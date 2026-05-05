@@ -1,4 +1,5 @@
 export const DEFAULT_VOICE_PROFILE = 'japanese_bright'
+export const DEFAULT_VOICE_ENGINE = 'auto'
 
 export const VOICE_PROFILE_OPTIONS = [
   {
@@ -61,6 +62,21 @@ export const VOICE_PROFILE_OPTIONS = [
     gender: 'f',
     style: 'warm',
     confirmation: 'Voice replies are now set to Cozy Streamer.',
+  },
+  {
+    value: 'sol_inspired',
+    label: 'Sol-Inspired',
+    group: 'OpenAI-inspired',
+    description: 'Savvy and relaxed, tuned to feel closer to the ChatGPT app voice style using the nearest supported OpenAI API voice.',
+    previewText: 'Hey, I am here and ready. Tell me what is going on, and we will sort it out together.',
+    preferBrowser: false,
+    backendVoice: 'marin',
+    rate: 0.98,
+    pitch: 0.98,
+    accent: 'english',
+    gender: 'n',
+    style: 'relaxed',
+    confirmation: 'Voice replies are now set to Sol-Inspired, using the closest supported OpenAI API voice style.',
   },
   {
     value: 'soft_english',
@@ -289,6 +305,63 @@ export const VOICE_PROFILE_OPTIONS = [
   },
 ]
 
+export const VOICE_ENGINE_OPTIONS = [
+  {
+    value: 'auto',
+    label: 'Auto voice routing',
+    group: 'Recommended',
+    description: 'Try the best matching engine for the selected preset first: Aivis for Japanese leaning voices, Chatterbox for expressive styles, XTTS as the durable multilingual baseline, then OpenAI or browser fallback.',
+  },
+  {
+    value: 'aivis',
+    label: 'AivisSpeech',
+    group: 'Japanese',
+    description: 'Best fit for Japanese-accented or anime-adjacent English presets when a local AivisSpeech engine is running.',
+  },
+  {
+    value: 'chatterbox',
+    label: 'Chatterbox Multilingual',
+    group: 'Expressive',
+    description: 'Use this when you want more expressive accents or more stylized voice replies from a configured local engine.',
+  },
+  {
+    value: 'xtts',
+    label: 'XTTS-v2',
+    group: 'Multilingual',
+    description: 'A durable multilingual baseline that works well as a general-purpose local reply engine.',
+  },
+  {
+    value: 'melo',
+    label: 'MeloTTS',
+    group: 'Fast local',
+    description: 'Fast generic local synthesis, useful for quick Indian-English or lightweight baseline testing.',
+  },
+  {
+    value: 'orca',
+    label: 'Picovoice Orca',
+    group: 'Low latency',
+    description: 'Good when you care more about fast local conversation turn-taking than rich cloud voices.',
+  },
+  {
+    value: 'azure_container',
+    label: 'Azure speech container',
+    group: 'Enterprise',
+    description: 'Best for enterprise or on-prem deployments where you want containerized speech instead of a hosted voice API.',
+  },
+  {
+    value: 'openai',
+    label: 'OpenAI TTS',
+    group: 'Cloud',
+    description: 'Use the OpenAI voice stack directly for cleaner hosted synthesis when a local engine is not configured.',
+  },
+  {
+    value: 'browser',
+    label: 'Windows/browser voice',
+    group: 'Local fallback',
+    description: 'Use the built-in browser speech voice on this machine instead of a backend engine.',
+  },
+]
+
 const FEMALE_HINTS = /(female|zira|aria|ava|samantha|serena|hazel|susan|sonia|libby|natasha|heera|priya|sara|jenny|shimmer|nova|nanami|haruka|sayaka|ayumi|yui|kyoko|mizuki)/i
 const MALE_HINTS = /(male|david|mark|guy|james|george|richard|ryan|ash|echo|onyx|sage|daniel|matthew|neil|arthur|thomas|adam)/i
 const JAPANESE_HINTS = /(japanese|japan|nanami|haruka|sayaka|ayumi|yui|kyoko|mizuki|ichiro)/i
@@ -296,13 +369,22 @@ const BRITISH_HINTS = /(gb|british|uk|england|libby|hazel|george|arthur)/i
 const WARM_HINTS = /(warm|soft|friend|story|shimmer|nova|fable)/i
 const DEEP_HINTS = /(deep|onyx|echo|sage|radio|presenter|noir|bass)/i
 const PROFILE_MAP = Object.fromEntries(VOICE_PROFILE_OPTIONS.map((option) => [option.value, option]))
+const ENGINE_MAP = Object.fromEntries(VOICE_ENGINE_OPTIONS.map((option) => [option.value, option]))
 
 export function normalizeVoiceProfile(value) {
   return PROFILE_MAP[value] ? value : DEFAULT_VOICE_PROFILE
 }
 
+export function normalizeVoiceEngine(value) {
+  return ENGINE_MAP[value] ? value : DEFAULT_VOICE_ENGINE
+}
+
 export function getVoiceProfile(value) {
   return PROFILE_MAP[normalizeVoiceProfile(value)]
+}
+
+export function getVoiceEngineOption(value) {
+  return ENGINE_MAP[normalizeVoiceEngine(value)]
 }
 
 export function buildVoicePreviewText(profileValue) {
@@ -395,6 +477,9 @@ export function resolveVoiceProfileFromPrompt(text) {
   }
   if (/\b(space|captain|sci fi|scifi)\b/.test(normalized)) {
     return 'space_captain'
+  }
+  if (/\b(sol)\b/.test(normalized) || (/\b(chatgpt)\b/.test(normalized) && /\bvoice\b/.test(normalized))) {
+    return 'sol_inspired'
   }
   if (/\b(noir|detective)\b/.test(normalized)) {
     return 'noir_detective'

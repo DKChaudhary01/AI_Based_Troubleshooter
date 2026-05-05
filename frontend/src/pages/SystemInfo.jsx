@@ -4,6 +4,7 @@ import {
   CheckCircle,
   Cpu,
   Download,
+  ExternalLink,
   Globe,
   HardDrive,
   Loader2,
@@ -173,6 +174,9 @@ export default function SystemInfo() {
       if (requestRef.current !== requestId) return null
 
       const value = config.type === 'items' ? (payload.items || []) : payload
+      if (sectionKey === 'packages' && value.length === 0) {
+        throw new Error('No package manifests were found for this running build.')
+      }
       setSections((prev) => ({ ...prev, [sectionKey]: value }))
       setErrors((prev) => ({ ...prev, [sectionKey]: '' }))
       setLoaded((prev) => ({ ...prev, [sectionKey]: true }))
@@ -510,7 +514,152 @@ export default function SystemInfo() {
             </>
           )}
         </div>
-      </div>
+        </div>
+
+      {false && (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div className="card p-4 min-h-[260px]">
+          <div className="flex items-center gap-2 mb-3">
+            <AlertTriangle size={13} className="text-[#FFD166]" />
+            <span className="text-xs font-display font-semibold text-[#E8ECF4]">Repair Signals</span>
+            {loading.signals && <Loader2 size={11} className="text-[#4A5568] animate-spin ml-auto" />}
+          </div>
+
+          {sections.signals ? (
+            <div className="space-y-3">
+              <div className="rounded-lg border border-[#1E2433] bg-[#0A0C10] px-3 py-3 text-xs text-[#E8ECF4] leading-relaxed">
+                {sections.signals.summary}
+              </div>
+
+              <div className="grid gap-3">
+                <div className="rounded-lg border border-[#1E2433] bg-[#0A0C10] p-3">
+                  <div className="text-[10px] font-mono text-[#4A5568] tracking-widest mb-2">EVENT VIEWER</div>
+                  {sections.signals.event_viewer?.length > 0 ? sections.signals.event_viewer.slice(0, 3).map((entry, index) => (
+                    <div key={`signal-event-${index}`} className={`${index < Math.min(sections.signals.event_viewer.length, 3) - 1 ? 'border-b border-[#1E2433] pb-2 mb-2' : ''}`}>
+                      <div className="text-[11px] text-[#E8ECF4]">{entry.provider || entry.log_name || 'Event'}</div>
+                      <div className="text-[10px] font-mono text-[#4A5568] mt-1">{entry.level || 'signal'} • event {entry.event_id || 'n/a'}</div>
+                      <div className="text-[11px] text-[#AAB4C5] mt-2 leading-relaxed">{entry.message}</div>
+                    </div>
+                  )) : (
+                    <div className="text-[11px] font-mono text-[#4A5568]">No recent Event Viewer signal stood out.</div>
+                  )}
+                </div>
+
+                <div className="rounded-lg border border-[#1E2433] bg-[#0A0C10] p-3">
+                  <div className="text-[10px] font-mono text-[#4A5568] tracking-widest mb-2">RECENT CHANGES</div>
+                  {sections.signals.recent_changes?.length > 0 ? sections.signals.recent_changes.slice(0, 3).map((entry, index) => (
+                    <div key={`signal-change-${index}`} className={`${index < Math.min(sections.signals.recent_changes.length, 3) - 1 ? 'border-b border-[#1E2433] pb-2 mb-2' : ''}`}>
+                      <div className="text-[11px] text-[#E8ECF4]">{entry.title || entry.kind}</div>
+                      <div className="text-[10px] font-mono text-[#4A5568] mt-1">{entry.kind || 'change'} • {entry.installed_on ? new Date(entry.installed_on).toLocaleString() : 'recent'}</div>
+                      <div className="text-[11px] text-[#AAB4C5] mt-2 leading-relaxed">{entry.description || entry.detail || 'Recent system change detected.'}</div>
+                    </div>
+                  )) : (
+                    <div className="text-[11px] font-mono text-[#4A5568]">No recent update or installer event stood out.</div>
+                  )}
+                </div>
+              </div>
+            </div>
+          ) : errors.signals ? (
+            <div className="text-xs font-mono text-[#FF4D4D]">{errors.signals}</div>
+          ) : (
+            <div className="space-y-3">
+              <InfoRowSkeleton />
+              <InfoRowSkeleton />
+              <InfoRowSkeleton />
+              <div className="h-16 rounded-lg bg-[#121826] animate-pulse" />
+            </div>
+          )}
+        </div>
+
+        <div className="card p-4 min-h-[260px]">
+          <div className="flex items-center gap-2 mb-3">
+            <Wrench size={13} className="text-[#06D6A0]" />
+            <span className="text-xs font-display font-semibold text-[#E8ECF4]">Driver Resolver</span>
+            {loading.drivers && <Loader2 size={11} className="text-[#4A5568] animate-spin ml-auto" />}
+          </div>
+
+          {sections.drivers ? (
+            <div className="space-y-3">
+              <div className="rounded-lg border border-[#1E2433] bg-[#0A0C10] px-3 py-3 text-xs text-[#E8ECF4] leading-relaxed">
+                {sections.drivers.summary}
+              </div>
+
+              {sections.drivers.quick_actions?.length > 0 && (
+                <div className="flex flex-wrap gap-2">
+                  {sections.drivers.quick_actions.map((action) => (
+                    <button
+                      key={action.id}
+                      type="button"
+                      onClick={() => handleSystemQuickAction(action)}
+                      disabled={systemActionBusy === action.id}
+                      className="inline-flex items-center gap-2 rounded-lg border border-[#1E2433] bg-[#0A0C10] px-3 py-2 text-[10px] font-mono text-[#AAB4C5] hover:border-[#06D6A0]/25 hover:text-[#E8ECF4] transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                    >
+                      {systemActionBusy === action.id ? <Loader2 size={11} className="animate-spin" /> : <Wrench size={11} />}
+                      {action.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <div className="space-y-2">
+                {sections.drivers.devices?.length > 0 ? sections.drivers.devices.map((device, index) => (
+                  <div key={`${device.hardware_id || device.device_name}-${index}`} className="rounded-lg border border-[#1E2433] bg-[#0A0C10] p-3 space-y-2">
+                    <div className="flex items-center justify-between gap-3 flex-wrap">
+                      <div>
+                        <div className="text-xs text-[#E8ECF4] break-words">{device.device_name}</div>
+                        <div className="text-[10px] font-mono text-[#4A5568] mt-1">
+                          {device.pnp_class || 'device'} • {device.status || 'Unknown'}{device.error_code ? ` • code ${device.error_code}` : ''}
+                        </div>
+                      </div>
+                      <div className={`inline-flex items-center gap-1 rounded-full border px-2 py-1 text-[10px] font-mono ${
+                        device.problem
+                          ? 'border-[#FF4D4D]/25 bg-[#FF4D4D]/10 text-[#FF7B7B]'
+                          : 'border-[#06D6A0]/25 bg-[#06D6A0]/10 text-[#7BE3C2]'
+                      }`}>
+                        {device.problem ? 'needs attention' : 'healthy'}
+                      </div>
+                    </div>
+                    {device.manufacturer && (
+                      <div className="text-[11px] text-[#AAB4C5]">Manufacturer: {device.manufacturer}</div>
+                    )}
+                    {device.hardware_id && (
+                      <div className="text-[10px] font-mono text-[#4A5568] break-all">{device.hardware_id}</div>
+                    )}
+                    {device.resources?.length > 0 && (
+                      <div className="flex flex-wrap gap-2">
+                        {device.resources.map((resource, resourceIndex) => (
+                          <a
+                            key={`${device.device_name}-${resource.url}-${resourceIndex}`}
+                            href={resource.url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E2433] bg-[#05070A] px-2.5 py-1.5 text-[10px] font-mono text-[#AAB4C5] hover:border-[#06D6A0]/25 hover:text-[#E8ECF4] transition-colors"
+                          >
+                            <ExternalLink size={11} />
+                            {resource.label}
+                          </a>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )) : (
+                  <div className="text-[11px] font-mono text-[#4A5568]">No device data is available yet.</div>
+                )}
+              </div>
+            </div>
+          ) : errors.drivers ? (
+            <div className="text-xs font-mono text-[#FF4D4D]">{errors.drivers}</div>
+          ) : (
+            <div className="space-y-3">
+              <InfoRowSkeleton />
+              <InfoRowSkeleton />
+              <InfoRowSkeleton />
+              <div className="h-16 rounded-lg bg-[#121826] animate-pulse" />
+            </div>
+          )}
+        </div>
+        </div>
+      )}
 
       <div>
         <div className="text-[10px] font-mono text-[#4A5568] tracking-widest mb-3">INSTALLED RUNTIMES</div>

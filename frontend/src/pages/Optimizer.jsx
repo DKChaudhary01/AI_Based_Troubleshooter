@@ -9,6 +9,7 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react'
+import DeepCleanPlanner from '../components/DeepCleanPlanner'
 import { getOptimizerOverview, runOptimizerTasks } from '../utils/api'
 import { useApp } from '../utils/AppContext'
 
@@ -174,7 +175,7 @@ export default function Optimizer() {
           <div className="text-[10px] font-mono text-[#00F5D4]">// PERFORMANCE OPTIMIZER</div>
           <div className="mt-1 text-xl font-display font-bold text-[#E8ECF4]">Free space, trim background load, and tidy stale app entries</div>
           <div className="mt-1 text-sm text-[#8892A4]">
-            `Ctrl+7` opens this workspace. Quick optimize is safe by default, and the riskier cleanup steps stay opt-in.
+            `Ctrl+6` opens this workspace. Quick optimize is safe by default, and the riskier cleanup steps stay opt-in.
           </div>
         </div>
         <div className="flex items-center gap-2">
@@ -220,6 +221,8 @@ export default function Optimizer() {
 
       {!showOptimizerSkeleton && (
         <>
+      <DeepCleanPlanner drives={drives} showNotification={showNotification} />
+
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
         <SectionCard
           title="Space Snapshot"

@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { HashRouter as Router, Routes, Route, Navigate, useLocation, useNavigate } from 'react-router-dom'
 import Sidebar from './components/Sidebar'
+import { NAV_ITEMS } from './components/Sidebar'
 import SettingsModal from './components/SettingsModal'
 import TopBar from './components/TopBar'
 import Dashboard from './pages/Dashboard'
@@ -9,22 +10,39 @@ import AutoFix from './pages/AutoFix'
 import SystemInfo from './pages/SystemInfo'
 import History from './pages/History'
 import Optimizer from './pages/Optimizer'
+import DriverBooster from './pages/DriverBooster'
+import EventViewer from './pages/EventViewer'
 import AIChat from './components/AIChat'
 import { AppProvider, useApp } from './utils/AppContext'
-import { DEFAULT_VOICE_PROFILE, normalizeVoiceProfile } from './utils/voiceProfiles'
+import {
+  DEFAULT_VOICE_ENGINE,
+  DEFAULT_VOICE_PROFILE,
+  normalizeVoiceEngine,
+  normalizeVoiceProfile,
+} from './utils/voiceProfiles'
 
 const SHELL_PREFS_STORAGE_KEY = 'ctrl-you.shell-layout.v1'
 const APP_SETTINGS_STORAGE_KEY = 'ctrl-you.app-settings.v1'
+const SHORTCUT_LAYOUT_VERSION = 6
 const SESSION_BOOT_REDIRECT_KEY = 'ctrl-you.session-booted'
 const DEFAULT_SHORTCUT_BINDINGS = {
-  '/chat': '1',
-  '/analyzer': '2',
-  '/autofix': '3',
-  '/system': '4',
-  '/history': '5',
-  '/dashboard': '6',
-  '/optimizer': '7',
+  ...Object.fromEntries(NAV_ITEMS.map((item) => [item.to, item.shortcut])),
   capture: 'u',
+  sidebarToggle: '`',
+  settings: 'shift+s',
+  voiceRepliesToggle: 'shift+r',
+  readLastResponse: 'alt+r',
+}
+const VALID_ROUTES = NAV_ITEMS.map((item) => item.to)
+
+function shortcutMatches(binding, event, key) {
+  const value = String(binding || '').toLowerCase().trim()
+  const parts = value.split('+').map((part) => part.trim()).filter(Boolean)
+  const wantsShift = parts.includes('shift')
+  const wantsAlt = parts.includes('alt')
+  const wantedKey = parts[parts.length - 1] || value
+  return key === wantedKey && Boolean(event.shiftKey) === wantsShift
+    && Boolean(event.altKey) === wantsAlt
 }
 
 function isPackagedDesktopApp() {
@@ -154,29 +172,42 @@ function readAppSettings() {
     return {
       defaultRoute: '/chat',
       shortcuts: { ...DEFAULT_SHORTCUT_BINDINGS },
+      shortcutLayoutVersion: SHORTCUT_LAYOUT_VERSION,
+      sidebarStartupCollapsed: true,
       voiceProfile: DEFAULT_VOICE_PROFILE,
+      voiceEngine: DEFAULT_VOICE_ENGINE,
     }
   }
 
   try {
     const raw = window.localStorage.getItem(APP_SETTINGS_STORAGE_KEY)
     const parsed = raw ? JSON.parse(raw) : {}
+    const shouldResetShortcuts = parsed?.shortcutLayoutVersion !== SHORTCUT_LAYOUT_VERSION
     const storedShortcuts = parsed?.shortcuts && typeof parsed.shortcuts === 'object'
-      ? parsed.shortcuts
+      ? Object.fromEntries(
+        Object.entries(parsed.shortcuts).filter(([key]) => ['capture', 'sidebarToggle', 'settings', 'voiceRepliesToggle', 'readLastResponse'].includes(key) || VALID_ROUTES.includes(key)),
+      )
       : {}
+    const normalizedDefaultRoute = VALID_ROUTES.includes(parsed?.defaultRoute) ? parsed.defaultRoute : '/chat'
     return {
-      defaultRoute: typeof parsed?.defaultRoute === 'string' ? parsed.defaultRoute : '/chat',
+      defaultRoute: normalizedDefaultRoute,
       shortcuts: {
         ...DEFAULT_SHORTCUT_BINDINGS,
-        ...storedShortcuts,
+        ...(shouldResetShortcuts ? {} : storedShortcuts),
       },
+      shortcutLayoutVersion: SHORTCUT_LAYOUT_VERSION,
+      sidebarStartupCollapsed: parsed?.sidebarStartupCollapsed !== false,
       voiceProfile: normalizeVoiceProfile(parsed?.voiceProfile),
+      voiceEngine: normalizeVoiceEngine(parsed?.voiceEngine),
     }
   } catch {
     return {
       defaultRoute: '/chat',
       shortcuts: { ...DEFAULT_SHORTCUT_BINDINGS },
+      shortcutLayoutVersion: SHORTCUT_LAYOUT_VERSION,
+      sidebarStartupCollapsed: true,
       voiceProfile: DEFAULT_VOICE_PROFILE,
+      voiceEngine: DEFAULT_VOICE_ENGINE,
     }
   }
 }
@@ -199,8 +230,8 @@ function readShellPrefs() {
 
 function PageShell({ children }) {
   return (
-    <section className="flex min-h-0 flex-1 overflow-hidden rounded-[30px] border border-[#1A2432] bg-[linear-gradient(180deg,rgba(14,18,26,0.98),rgba(9,12,18,0.98))] shadow-[0_24px_80px_rgba(0,0,0,0.32)]">
-      <div className="min-h-0 flex-1 overflow-y-auto p-6">
+    <section className="flex min-h-0 min-w-0 flex-1 overflow-hidden rounded-[30px] border border-[#1A2432] bg-[linear-gradient(180deg,rgba(14,18,26,0.98),rgba(9,12,18,0.98))] shadow-[0_24px_80px_rgba(0,0,0,0.32)]">
+      <div className="app-page-scroll min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden p-6">
         {children}
       </div>
     </section>
@@ -214,11 +245,15 @@ function AppShell() {
   const packagedDesktop = isPackagedDesktopApp()
   const storedPrefs = readShellPrefs()
   const storedSettings = readAppSettings()
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(storedPrefs.sidebarCollapsed)
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(
+    typeof storedSettings.sidebarStartupCollapsed === 'boolean'
+      ? storedSettings.sidebarStartupCollapsed
+      : storedPrefs.sidebarCollapsed,
+  )
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [appSettings, setAppSettings] = useState(storedSettings)
   const shortcutRouteMap = Object.entries(appSettings.shortcuts || {})
-    .filter(([route]) => route !== 'capture')
+    .filter(([route]) => VALID_ROUTES.includes(route))
     .reduce((acc, [route, key]) => {
       acc[String(key).toLowerCase()] = route
       return acc
@@ -262,17 +297,41 @@ function AppShell() {
     let captureInFlight = false
 
     const handleKeyDown = (event) => {
-      if (event.defaultPrevented || event.repeat || event.altKey || event.shiftKey) return
+      if (event.defaultPrevented || event.repeat) return
       if (!event.ctrlKey && !event.metaKey) return
 
       const key = String(event.key || '').toLowerCase()
-      if (shortcutRouteMap[key]) {
+      if (shortcutMatches(appSettings.shortcuts?.settings || DEFAULT_SHORTCUT_BINDINGS.settings, event, key)) {
+        event.preventDefault()
+        setSettingsOpen(true)
+        return
+      }
+
+      if (shortcutMatches(appSettings.shortcuts?.voiceRepliesToggle || DEFAULT_SHORTCUT_BINDINGS.voiceRepliesToggle, event, key)) {
+        event.preventDefault()
+        window.dispatchEvent(new CustomEvent('ctrl-you-toggle-voice-replies'))
+        return
+      }
+
+      if (shortcutMatches(appSettings.shortcuts?.readLastResponse || DEFAULT_SHORTCUT_BINDINGS.readLastResponse, event, key)) {
+        event.preventDefault()
+        window.dispatchEvent(new CustomEvent('ctrl-you-read-last-response'))
+        return
+      }
+
+      if (!event.shiftKey && !event.altKey && shortcutRouteMap[key]) {
         event.preventDefault()
         navigate(shortcutRouteMap[key])
         return
       }
 
-      if (key !== String(appSettings.shortcuts?.capture || DEFAULT_SHORTCUT_BINDINGS.capture).toLowerCase()) return
+      if (shortcutMatches(appSettings.shortcuts?.sidebarToggle || DEFAULT_SHORTCUT_BINDINGS.sidebarToggle, event, key)) {
+        event.preventDefault()
+        setSidebarCollapsed((value) => !value)
+        return
+      }
+
+      if (!shortcutMatches(appSettings.shortcuts?.capture || DEFAULT_SHORTCUT_BINDINGS.capture, event, key)) return
 
       event.preventDefault()
       if (packagedDesktop) {
@@ -378,6 +437,7 @@ function AppShell() {
 
       return {
         ...prev,
+        shortcutLayoutVersion: SHORTCUT_LAYOUT_VERSION,
         shortcuts: nextShortcuts,
       }
     })
@@ -398,7 +458,7 @@ function AppShell() {
         <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
           <TopBar />
 
-          <div className="flex min-h-0 flex-1 p-4">
+          <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden p-4">
             <main className="flex min-w-0 flex-1 overflow-hidden">
               <Routes>
                 <Route path="/" element={<Navigate to="/chat" replace />} />
@@ -412,6 +472,8 @@ function AppShell() {
                 <Route path="/system" element={<PageShell><SystemInfo /></PageShell>} />
                 <Route path="/history" element={<PageShell><History /></PageShell>} />
                 <Route path="/optimizer" element={<PageShell><Optimizer /></PageShell>} />
+                <Route path="/driver-booster" element={<PageShell><DriverBooster /></PageShell>} />
+                <Route path="/event-viewer" element={<PageShell><EventViewer /></PageShell>} />
               </Routes>
             </main>
           </div>

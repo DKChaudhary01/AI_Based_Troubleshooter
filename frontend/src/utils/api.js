@@ -61,6 +61,14 @@ async function getTauriInvoke() {
   return tauriInvokePromise
 }
 
+export async function restartDesktopApp() {
+  if (!isPackagedDesktopApp()) {
+    throw new Error('Relaunch is available inside the CTRL+YOU desktop app.')
+  }
+  const { invoke } = await getTauriInvoke()
+  return invoke('restart_app')
+}
+
 async function packagedRequest(path, options = {}) {
   const { invoke } = await getTauriInvoke()
   const method = options.method || 'GET'
@@ -145,6 +153,17 @@ export async function getAssistantStatus(provider = 'auto') {
   return request(`/assistant/status?${params.toString()}`)
 }
 
+export async function getProviderKeys() {
+  return request('/assistant/provider-keys')
+}
+
+export async function saveProviderKey({ provider, apiKey = '', clear = false } = {}) {
+  return request('/assistant/provider-keys', {
+    method: 'POST',
+    body: JSON.stringify({ provider, api_key: apiKey, clear }),
+  })
+}
+
 export async function getAutoStartStatus() {
   return request('/app/autostart')
 }
@@ -179,6 +198,101 @@ export async function setDownloadAutomationPolicy(policy) {
   return request('/download-automation/policy', {
     method: 'POST',
     body: JSON.stringify(policy || {}),
+  })
+}
+
+export async function getAssistantAutomations(kind = '') {
+  const params = new URLSearchParams()
+  if (kind) params.set('kind', kind)
+  const query = params.toString()
+  return request(`/assistant/automations${query ? `?${query}` : ''}`)
+}
+
+export async function createAssistantTimer({ seconds, label = '' }) {
+  return request('/assistant/automations/timer', {
+    method: 'POST',
+    body: JSON.stringify({ seconds, label }),
+  })
+}
+
+export async function createAssistantAlarm({ timeIso, label = '' }) {
+  return request('/assistant/automations/alarm', {
+    method: 'POST',
+    body: JSON.stringify({ time_iso: timeIso, label }),
+  })
+}
+
+export async function createAssistantRoutine({
+  label = '',
+  scheduleKind = 'daily',
+  timeHhmm,
+  days = [],
+  actionId,
+  actionParams = {},
+} = {}) {
+  return request('/assistant/automations/routine', {
+    method: 'POST',
+    body: JSON.stringify({
+      label,
+      schedule_kind: scheduleKind,
+      time_hhmm: timeHhmm,
+      days,
+      action_id: actionId,
+      action_params: actionParams,
+    }),
+  })
+}
+
+export async function cancelAssistantAutomation({ kind = '', query = '' } = {}) {
+  return request('/assistant/automations/cancel', {
+    method: 'POST',
+    body: JSON.stringify({ kind, query }),
+  })
+}
+
+export async function getAssistantCustomTools() {
+  return request('/assistant/custom-tools')
+}
+
+export async function saveAssistantCustomTool(tool) {
+  return request('/assistant/custom-tools', {
+    method: 'POST',
+    body: JSON.stringify(tool || {}),
+  })
+}
+
+export async function deleteAssistantCustomTool(query) {
+  return request('/assistant/custom-tools/delete', {
+    method: 'POST',
+    body: JSON.stringify({ query }),
+  })
+}
+
+export async function getAssistantSelfImprovements(status = '') {
+  const params = new URLSearchParams()
+  if (status) params.set('status', status)
+  const query = params.toString()
+  return request(`/assistant/self-improvements${query ? `?${query}` : ''}`)
+}
+
+export async function saveAssistantSelfImprovement(item) {
+  return request('/assistant/self-improvements', {
+    method: 'POST',
+    body: JSON.stringify(item || {}),
+  })
+}
+
+export async function deleteAssistantSelfImprovement(query) {
+  return request('/assistant/self-improvements/delete', {
+    method: 'POST',
+    body: JSON.stringify({ query }),
+  })
+}
+
+export async function updateAssistantSelfImprovementStatus(query, status) {
+  return request('/assistant/self-improvements/status', {
+    method: 'POST',
+    body: JSON.stringify({ query, status }),
   })
 }
 
@@ -238,6 +352,40 @@ export async function getSystemInfoSection(section) {
   return request(`/system-info/${normalized}`)
 }
 
+export async function getRepairIntelligence({
+  issueText = '',
+  issueExplanation = '',
+  exePath = '',
+  hours = 24,
+  limit = 8,
+} = {}) {
+  return request('/troubleshooting/repair-intelligence', {
+    method: 'POST',
+    body: JSON.stringify({
+      issue_text: issueText,
+      issue_explanation: issueExplanation,
+      exe_path: exePath,
+      hours,
+      limit,
+    }),
+  })
+}
+
+export async function getDependencyDoctorReport({
+  issueText = '',
+  issueExplanation = '',
+  exePath = '',
+} = {}) {
+  return request('/troubleshooting/dependency-doctor', {
+    method: 'POST',
+    body: JSON.stringify({
+      issue_text: issueText,
+      issue_explanation: issueExplanation,
+      exe_path: exePath,
+    }),
+  })
+}
+
 export async function getRuntimeVersionOptions(runtimeKey, { currentVersion = '', family = '' } = {}) {
   const normalized = String(runtimeKey || '').trim().toLowerCase()
   if (!normalized) {
@@ -269,6 +417,36 @@ export async function runOptimizerTasks({
   })
 }
 
+export async function scanDeepClean({
+  drive = '',
+  riskMode = 'safe',
+} = {}) {
+  return request('/optimizer/deep-clean/scan', {
+    method: 'POST',
+    body: JSON.stringify({
+      drive,
+      risk_mode: riskMode,
+    }),
+  })
+}
+
+export async function runDeepClean({
+  scanId = '',
+  candidateIds = [],
+} = {}) {
+  return request('/optimizer/deep-clean/run', {
+    method: 'POST',
+    body: JSON.stringify({
+      scan_id: scanId,
+      candidate_ids: candidateIds,
+    }),
+  })
+}
+
+export async function getDeepCleanMemory() {
+  return request('/optimizer/deep-clean/memory')
+}
+
 export async function askAssistant(question, context = '') {
   return request('/ask', {
     method: 'POST',
@@ -297,10 +475,13 @@ export async function transcribeAssistantAudio(audioData, { provider = 'auto' } 
   })
 }
 
-export async function synthesizeAssistantSpeech(text, { provider = 'auto', voiceProfile = 'neutral' } = {}) {
+export async function synthesizeAssistantSpeech(
+  text,
+  { provider = 'auto', voiceProfile = 'neutral', voiceEngine = 'auto' } = {},
+) {
   return request('/assistant/speak', {
     method: 'POST',
-    body: JSON.stringify({ text, provider, voice_profile: voiceProfile }),
+    body: JSON.stringify({ text, provider, voice_profile: voiceProfile, voice_engine: voiceEngine }),
   })
 }
 
@@ -439,6 +620,55 @@ export async function openRemoteDllBrowser({
       issue_text: issueText,
       issue_explanation: issueExplanation,
       dll_name: dllName,
+    }),
+  })
+}
+
+export async function createGuidedFixSnapshot({
+  label = '',
+  issueText = '',
+  issueExplanation = '',
+  exePath = '',
+  registryPaths = [],
+  extraPaths = [],
+} = {}) {
+  return request('/guided-fix/snapshot', {
+    method: 'POST',
+    body: JSON.stringify({
+      label,
+      issue_text: issueText,
+      issue_explanation: issueExplanation,
+      exe_path: exePath,
+      registry_paths: registryPaths,
+      extra_paths: extraPaths,
+    }),
+  })
+}
+
+export async function restoreGuidedFixSnapshot({
+  snapshotId = '',
+  snapshotPath = '',
+} = {}) {
+  return request('/guided-fix/restore-snapshot', {
+    method: 'POST',
+    body: JSON.stringify({
+      snapshot_id: snapshotId,
+      snapshot_path: snapshotPath,
+    }),
+  })
+}
+
+export async function verifyGuidedFixTarget({
+  exePath,
+  issueText = '',
+  issueExplanation = '',
+} = {}) {
+  return request('/guided-fix/verify', {
+    method: 'POST',
+    body: JSON.stringify({
+      exe_path: exePath,
+      issue_text: issueText,
+      issue_explanation: issueExplanation,
     }),
   })
 }

@@ -20,6 +20,8 @@ backend/download-automation.json
 backend/self_improvements.json
 backend/custom_tools.json
 backend/guided-fix/
+backend/deep-clean-memory.json
+backend/deep-clean-scans/
 .env
 .env.*
 **/.env

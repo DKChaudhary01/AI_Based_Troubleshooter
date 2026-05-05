@@ -5,19 +5,23 @@ import SeverityBadge from '../components/SeverityBadge'
 import { useApp } from '../utils/AppContext'
 import {
   applyFix,
+  createGuidedFixSnapshot,
   getDownloadAutomationPolicy,
   getFixPlan,
   openRemoteDllBrowser,
+  restoreGuidedFixSnapshot,
   runInstantDllAutofix,
   runAssistantAction,
   runLocalDllRepair,
   runRemoteDllRepair,
   setDownloadAutomationPolicy,
+  verifyGuidedFixTarget,
 } from '../utils/api'
 
 const RISK_COLOR = { none: '#06D6A0', low: '#3B82F6', medium: '#FFD166', high: '#FF4D4D' }
 const STATUS_STYLES = {
   completed: { label: 'completed', className: 'border-[#06D6A0]/30 bg-[#06D6A0]/10 text-[#06D6A0]' },
+  partial: { label: 'partial', className: 'border-[#FFD166]/30 bg-[#FFD166]/10 text-[#FFD166]' },
   opened: { label: 'opened', className: 'border-[#06D6A0]/30 bg-[#06D6A0]/10 text-[#06D6A0]' },
   awaiting_approval: { label: 'ready', className: 'border-[#FFD166]/30 bg-[#FFD166]/10 text-[#FFD166]' },
   admin_requested: { label: 'admin requested', className: 'border-[#FFD166]/30 bg-[#FFD166]/10 text-[#FFD166]' },
@@ -120,6 +124,42 @@ function isDllRemoteAutomationSource(resource, analysis) {
   )
 }
 
+function isMeaningfulVerificationAction(action) {
+  const kind = String(action?.kind || '').toLowerCase()
+  return Boolean(kind) && !['url', 'uri'].includes(kind)
+}
+
+function countResolvedActionSteps(stepList = []) {
+  return stepList.filter((item) => item?.actionId && !['pending', 'awaiting_approval'].includes(String(item?.status || '').toLowerCase())).length
+}
+
+function countPendingActionSteps(stepList = []) {
+  return stepList.filter((item) => item?.actionId && ['pending', 'awaiting_approval'].includes(String(item?.status || '').toLowerCase())).length
+}
+
+function hasExecutedVerifiableAction(stepList = []) {
+  return stepList.some((item) => (
+    item?.actionId
+    && ['completed', 'opened'].includes(String(item?.status || '').toLowerCase())
+    && isMeaningfulVerificationAction(item?.action)
+  ))
+}
+
+function verificationTone(status) {
+  if (status === 'verified_fixed') return 'success'
+  if (status === 'manual_verification_required') return 'success'
+  return 'error'
+}
+
+function verificationMessage(status) {
+  if (status === 'verified_fixed') return 'Auto verification says the target stayed up cleanly.'
+  if (status === 'manual_verification_required') return 'Windows wants elevation before auto verification can finish this launch.'
+  if (status === 'same_error_detected') return 'Auto verification still saw the same error family.'
+  if (status === 'launch_changed') return 'Auto verification saw a different launch outcome after the fix.'
+  if (status === 'launch_failed') return 'Auto verification saw the target exit before it stayed stable.'
+  return 'Auto verification could not confirm the repair yet.'
+}
+
 export default function AutoFix() {
   const location = useLocation()
   const navigate = useNavigate()
@@ -143,6 +183,11 @@ export default function AutoFix() {
   const [remoteRepairResult, setRemoteRepairResult] = useState(null)
   const [remoteBrowserBusy, setRemoteBrowserBusy] = useState('')
   const [remoteBrowserResult, setRemoteBrowserResult] = useState(null)
+  const [snapshotBusy, setSnapshotBusy] = useState(false)
+  const [snapshotResult, setSnapshotResult] = useState(null)
+  const [rollbackBusy, setRollbackBusy] = useState(false)
+  const [verificationBusy, setVerificationBusy] = useState(false)
+  const [verificationResult, setVerificationResult] = useState(null)
   const autoRunRequestRef = useRef('')
   const targetExecutablePath = String(currentAnalysis?.targetExecutablePath || '').trim()
   const canTryLocalDllRepair = Boolean(targetExecutablePath && looksLikeDllRepairCase(currentAnalysis))
@@ -219,6 +264,11 @@ export default function AutoFix() {
   }, [currentAnalysis])
 
   useEffect(() => {
+    setSnapshotResult(null)
+    setVerificationResult(null)
+  }, [currentAnalysis?.id, currentAnalysis?.timestamp, targetExecutablePath])
+
+  useEffect(() => {
     let cancelled = false
 
     async function loadPolicy() {
@@ -275,21 +325,147 @@ export default function AutoFix() {
     }
   }
 
+  async function handleCreateSnapshot({ silent = false } = {}) {
+    if (!targetExecutablePath) {
+      if (!silent) {
+        showNotification('Choose the target EXE first so Guided Fix can create a rollback snapshot.', 'error')
+      }
+      return null
+    }
+
+    setSnapshotBusy(true)
+    try {
+      const result = await createGuidedFixSnapshot({
+        label: currentAnalysis?.errorMessage || currentAnalysis?.language || 'Scoped repair snapshot',
+        issueText: currentAnalysis?.errorMessage || '',
+        issueExplanation: currentAnalysis?.explanation || '',
+        exePath: targetExecutablePath,
+      })
+      setSnapshotResult(result)
+      if (!silent) {
+        showNotification(result.summary || 'Safety snapshot created.')
+      }
+      return result
+    } catch (error) {
+      if (!silent) {
+        showNotification(error.message || 'Could not create the rollback snapshot.', 'error')
+      }
+      return null
+    } finally {
+      setSnapshotBusy(false)
+    }
+  }
+
+  async function ensureSnapshotAvailable() {
+    if (!targetExecutablePath) return null
+    if (snapshotResult?.snapshot_id && snapshotResult?.exe_path === targetExecutablePath) {
+      return snapshotResult
+    }
+    return handleCreateSnapshot({ silent: true })
+  }
+
+  async function handleRestoreSnapshot() {
+    if (!snapshotResult?.snapshot_id && !snapshotResult?.snapshot_path) {
+      showNotification('Create a safety snapshot first so Guided Fix has something to roll back to.', 'error')
+      return
+    }
+
+    setRollbackBusy(true)
+    try {
+      const result = await restoreGuidedFixSnapshot({
+        snapshotId: snapshotResult?.snapshot_id || '',
+        snapshotPath: snapshotResult?.snapshot_path || '',
+      })
+      showNotification(result.summary || 'Rollback completed.', 'success')
+      await checkBackend()
+    } catch (error) {
+      showNotification(error.message || 'Could not restore the repair snapshot.', 'error')
+    } finally {
+      setRollbackBusy(false)
+    }
+  }
+
+  function shouldAutoVerifyAfterGuidedRun(stepList = []) {
+    if (!targetExecutablePath) return false
+    if (looksLikeDllRepairCase(currentAnalysis)) return false
+    if (!Array.isArray(stepList) || stepList.length === 0) return false
+    if (countPendingActionSteps(stepList) > 0) return false
+    return hasExecutedVerifiableAction(stepList)
+  }
+
+  async function runVerification({ silent = false } = {}) {
+    if (!targetExecutablePath) {
+      if (!silent) {
+        showNotification('Choose the target EXE first so Guided Fix can verify the launch.', 'error')
+      }
+      return null
+    }
+
+    setVerificationBusy(true)
+    try {
+      const result = await verifyGuidedFixTarget({
+        exePath: targetExecutablePath,
+        issueText: currentAnalysis?.errorMessage || '',
+        issueExplanation: currentAnalysis?.explanation || '',
+      })
+      setVerificationResult(result)
+      if (!silent) {
+        showNotification(verificationMessage(result.status), verificationTone(result.status))
+      }
+      await checkBackend()
+      return result
+    } catch (error) {
+      if (!silent) {
+        showNotification(error.message || 'Could not verify the target launch.', 'error')
+      }
+      return {
+        status: 'verification_failed',
+        summary: error.message || 'Could not verify the target launch.',
+      }
+    } finally {
+      setVerificationBusy(false)
+    }
+  }
+
+  async function handleVerifyTarget() {
+    await runVerification({ silent: false })
+  }
+
   async function handleApplyFix() {
     setApplying(true)
     setRunSummary(null)
 
     try {
+      const snapshot = targetExecutablePath ? await ensureSnapshotAvailable() : null
+      if (targetExecutablePath) {
+        setSnapshotResult((current) => current || snapshot)
+      }
       const result = await applyFix(currentAnalysis)
+      const nextSteps = result.steps || []
+      let autoVerification = null
+      if (shouldAutoVerifyAfterGuidedRun(nextSteps)) {
+        autoVerification = await runVerification({ silent: true })
+      }
       setSteps(result.steps || [])
       setIssueSignature(result.issueSignature || 'general_support')
       setRunSummary({
-        status: result.status,
+        status: autoVerification && autoVerification.status !== 'verified_fixed'
+          ? (autoVerification.status === 'manual_verification_required' ? 'admin_requested' : 'partial')
+          : result.status,
         executedSteps: result.executedSteps || 0,
         pendingSteps: result.pendingSteps || 0,
         durationSeconds: result.durationSeconds || 0,
+        snapshotReady: Boolean(snapshot),
+        autoVerified: Boolean(autoVerification),
+        verificationStatus: autoVerification?.status || '',
+        verificationSummary: autoVerification?.summary || '',
       })
-      if ((result.executedSteps || 0) > 0) {
+      if (autoVerification) {
+        showNotification(
+          `Guided Fix ran ${result.executedSteps || 0} safe step${result.executedSteps === 1 ? '' : 's'} and then auto-verified the target app. ${verificationMessage(autoVerification.status)}`,
+          verificationTone(autoVerification.status),
+        )
+      } else if ((result.executedSteps || 0) > 0) {
         showNotification(`Guided Fix ran ${result.executedSteps} safe step${result.executedSteps === 1 ? '' : 's'} automatically.`)
       } else if ((result.pendingSteps || 0) > 0) {
         showNotification('Guided Fix prepared the plan. The remaining steps are ready for your click.')
@@ -309,13 +485,19 @@ export default function AutoFix() {
 
     setRunningStepId(step.id)
     try {
+      const snapshot = (!looksLikeDllRepairCase(currentAnalysis) && targetExecutablePath)
+        ? await ensureSnapshotAvailable()
+        : null
+      if (snapshot) {
+        setSnapshotResult((current) => current || snapshot)
+      }
       const result = await runAssistantAction(issueSignature, step.actionId, {
         approved: true,
         asAdmin: Boolean(step.action?.requires_admin),
         params: step.params || {},
       })
 
-      setSteps((prev) => prev.map((item) => {
+      const nextSteps = steps.map((item) => {
         if (item.id !== step.id) return item
         return {
           ...item,
@@ -323,13 +505,40 @@ export default function AutoFix() {
           output: result.output || '',
           action: result.action || item.action,
         }
+      })
+      setSteps(nextSteps)
+
+      let autoVerification = null
+      if (shouldAutoVerifyAfterGuidedRun(nextSteps)) {
+        autoVerification = await runVerification({ silent: true })
+      }
+
+      setRunSummary((current) => ({
+        source: current?.source || 'plan',
+        status: autoVerification && autoVerification.status !== 'verified_fixed'
+          ? (autoVerification.status === 'manual_verification_required' ? 'admin_requested' : 'partial')
+          : (countPendingActionSteps(nextSteps) > 0 ? 'awaiting_approval' : 'completed'),
+        executedSteps: countResolvedActionSteps(nextSteps),
+        pendingSteps: countPendingActionSteps(nextSteps),
+        durationSeconds: current?.durationSeconds || 0,
+        snapshotReady: current?.snapshotReady || Boolean(snapshotResult) || Boolean(snapshot),
+        autoVerified: current?.autoVerified || Boolean(autoVerification),
+        verificationStatus: autoVerification?.status || current?.verificationStatus || '',
+        verificationSummary: autoVerification?.summary || current?.verificationSummary || '',
       }))
 
-      showNotification(
-        result.admin_requested
-          ? 'Windows requested elevation for that Guided Fix step.'
-          : 'Guided Fix step sent to your PC.'
-      )
+      if (autoVerification) {
+        showNotification(
+          `Guided Fix step completed and then auto-verified the target app. ${verificationMessage(autoVerification.status)}`,
+          verificationTone(autoVerification.status),
+        )
+      } else {
+        showNotification(
+          result.admin_requested
+            ? 'Windows requested elevation for that Guided Fix step.'
+            : 'Guided Fix step sent to your PC.'
+        )
+      }
       await checkBackend()
     } catch (error) {
       setSteps((prev) => prev.map((item) => {
@@ -355,6 +564,7 @@ export default function AutoFix() {
     setDllRepairBusy(true)
     setDllRepairResult(null)
     try {
+      await ensureSnapshotAvailable()
       const useBundledMss32Candidates = /mss32|miles sound/i.test(`${currentAnalysis?.errorMessage || ''}\n${currentAnalysis?.explanation || ''}`)
       const result = await runLocalDllRepair({
         exePath: targetExecutablePath,
@@ -390,6 +600,7 @@ export default function AutoFix() {
     setRemoteBrowserResult(null)
 
     try {
+      await ensureSnapshotAvailable()
       const result = await runInstantDllAutofix({
         exePath: targetExecutablePath,
         issueText: currentAnalysis?.errorMessage || '',
@@ -481,6 +692,7 @@ export default function AutoFix() {
     setRemoteRepairBusy(resource.id)
     setRemoteRepairResult(null)
     try {
+      await ensureSnapshotAvailable()
       const result = await runRemoteDllRepair({
         exePath: targetExecutablePath,
         issueText: currentAnalysis?.errorMessage || '',
@@ -511,6 +723,9 @@ export default function AutoFix() {
       setRemoteRepairResult(null)
     }
     try {
+      if (autoDeploy && targetExecutablePath) {
+        await ensureSnapshotAvailable()
+      }
       const result = await openRemoteDllBrowser({
         sourceUrl: resource.url,
         issueText: currentAnalysis?.errorMessage || '',
@@ -730,6 +945,22 @@ export default function AutoFix() {
               <div className="text-xs text-[#8892A4] font-mono">
                 {runSummary.pendingSteps} step{runSummary.pendingSteps === 1 ? '' : 's'} still ready for approval • {runSummary.durationSeconds.toFixed(2)}s
               </div>
+              {runSummary.snapshotReady && (
+                <div className="text-[11px] font-mono text-[#7DD3FC]">
+                  Safety snapshot is ready if you need to roll back.
+                </div>
+              )}
+              {runSummary.autoVerified && runSummary.verificationStatus && (
+                <div className={`text-[11px] font-mono ${
+                  runSummary.verificationStatus === 'verified_fixed'
+                    ? 'text-[#7BE3C2]'
+                    : runSummary.verificationStatus === 'manual_verification_required'
+                      ? 'text-[#FFD166]'
+                      : 'text-[#FF7B7B]'
+                }`}>
+                  Auto verification: {runSummary.verificationStatus} • {runSummary.verificationSummary}
+                </div>
+              )}
               <div className={`inline-flex items-center gap-2 px-2.5 py-1 rounded border text-[10px] font-mono ${statusMeta(runSummary.status).className}`}>
                 {statusMeta(runSummary.status).label}
               </div>
@@ -746,6 +977,91 @@ export default function AutoFix() {
             {applying ? <><Loader2 size={14} className="animate-spin" /> Running Guided Fix...</> : <><Play size={14} /> Run Guided Fix</>}
           </button>
         </div>
+      </div>
+
+      <div className="card p-4 space-y-4">
+        <div className="flex items-center justify-between gap-3 flex-wrap">
+          <div>
+            <div className="text-[10px] font-mono text-[#4A5568] tracking-widest">SAFETY SNAPSHOT + VERIFICATION</div>
+            <div className="mt-1 text-sm text-[#E8ECF4]">
+              Guided Fix can create a scoped rollback snapshot before risky repair work, then relaunch the target EXE and classify what happened afterward.
+            </div>
+          </div>
+          {targetExecutablePath && (
+            <div className="text-[10px] font-mono text-[#4A5568] break-all">
+              Target: {targetExecutablePath}
+            </div>
+          )}
+        </div>
+
+        <div className="flex flex-wrap gap-2">
+          <button
+            onClick={() => handleCreateSnapshot()}
+            disabled={snapshotBusy || !targetExecutablePath}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#3B82F6]/10 border border-[#3B82F6]/25 text-[#9CC7FF] text-xs font-mono hover:bg-[#3B82F6]/20 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+          >
+            {snapshotBusy ? <Loader2 size={12} className="animate-spin" /> : <FolderOpen size={12} />}
+            {snapshotBusy ? 'Creating snapshot...' : 'Create safety snapshot'}
+          </button>
+
+          <button
+            onClick={handleRestoreSnapshot}
+            disabled={rollbackBusy || !snapshotResult}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#FFD166]/10 border border-[#FFD166]/25 text-[#FFD166] text-xs font-mono hover:bg-[#FFD166]/20 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+          >
+            {rollbackBusy ? <Loader2 size={12} className="animate-spin" /> : <AlertTriangle size={12} />}
+            {rollbackBusy ? 'Rolling back...' : 'Rollback snapshot'}
+          </button>
+
+          <button
+            onClick={handleVerifyTarget}
+            disabled={verificationBusy || !targetExecutablePath}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#06D6A0]/10 border border-[#06D6A0]/25 text-[#7BE3C2] text-xs font-mono hover:bg-[#06D6A0]/20 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+          >
+            {verificationBusy ? <Loader2 size={12} className="animate-spin" /> : <CheckCircle2 size={12} />}
+            {verificationBusy ? 'Verifying launch...' : 'Verify target app now'}
+          </button>
+        </div>
+
+        {snapshotResult && (
+          <div className="rounded-xl border border-[#1E2433] bg-[#0A0F16] p-3 text-[11px] font-mono text-[#AAB4C5] space-y-2">
+            <div><span className="text-[#4A5568]">Snapshot:</span> {snapshotResult.snapshot_id}</div>
+            <div><span className="text-[#4A5568]">Summary:</span> {snapshotResult.summary}</div>
+            {snapshotResult.restore_point?.message && (
+              <div><span className="text-[#4A5568]">Restore point:</span> {snapshotResult.restore_point.status} • {snapshotResult.restore_point.message}</div>
+            )}
+            {snapshotResult.snapshot_path && (
+              <div className="break-all"><span className="text-[#4A5568]">Saved at:</span> {snapshotResult.snapshot_path}</div>
+            )}
+          </div>
+        )}
+
+        {verificationResult && (
+          <div className="rounded-xl border border-[#1E2433] bg-[#0A0F16] p-3 text-[11px] font-mono text-[#AAB4C5] space-y-2">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="text-[#E8ECF4]">Verification result</span>
+              <span className={`px-1.5 py-0.5 rounded border ${
+                verificationResult.status === 'verified_fixed'
+                  ? 'border-[#06D6A0]/30 bg-[#06D6A0]/10 text-[#06D6A0]'
+                  : verificationResult.status === 'manual_verification_required'
+                    ? 'border-[#FFD166]/30 bg-[#FFD166]/10 text-[#FFD166]'
+                    : 'border-[#FF4D4D]/30 bg-[#FF4D4D]/10 text-[#FF7B7B]'
+              }`}>
+                {verificationResult.status}
+              </span>
+            </div>
+            <div>{verificationResult.summary}</div>
+            {verificationResult.launch?.window_title && (
+              <div className="break-words"><span className="text-[#4A5568]">Window:</span> {verificationResult.launch.window_title}</div>
+            )}
+            {verificationResult.launch?.pid && (
+              <div><span className="text-[#4A5568]">PID:</span> {verificationResult.launch.pid}</div>
+            )}
+            {verificationResult.cleanup?.message && (
+              <div><span className="text-[#4A5568]">Pre-launch cleanup:</span> {verificationResult.cleanup.message}</div>
+            )}
+          </div>
+        )}
       </div>
 
       {(canTryLocalDllRepair || (looksLikeDllRepairCase(currentAnalysis) && !targetExecutablePath)) && (

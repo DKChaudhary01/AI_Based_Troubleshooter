@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import time
+from pathlib import Path
 from typing import Any
 
 from runtime_paths import executable_dir, source_dir
@@ -230,15 +231,88 @@ def probe_runtime_versions() -> list[dict[str, str]]:
     return runtime_info
 
 
+def _dedupe_paths(paths: list[Path]) -> list[Path]:
+    unique: list[Path] = []
+    seen: set[str] = set()
+    for path in paths:
+        try:
+            resolved = path.resolve()
+        except OSError:
+            resolved = path
+        key = str(resolved).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(path)
+    return unique
+
+
+def _package_roots() -> list[Path]:
+    roots = [PROJECT_ROOT, source_dir().parent, Path.cwd()]
+    env_root = os.getenv("CTRL_YOU_PROJECT_ROOT")
+    if env_root:
+        roots.insert(0, Path(env_root))
+
+    for anchor in [source_dir(), executable_dir(), Path.cwd()]:
+        roots.extend(anchor.parents[:5])
+
+    return _dedupe_paths(roots)
+
+
+def _read_package_json_versions(file_path: Path) -> dict[str, str]:
+    try:
+        data = json.loads(file_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+    versions: dict[str, str] = {}
+    versions.update(data.get("dependencies", {}) or {})
+    versions.update(data.get("devDependencies", {}) or {})
+    return {str(name): str(version) for name, version in versions.items()}
+
+
+def _read_package_lock_versions(file_path: Path) -> dict[str, str]:
+    try:
+        data = json.loads(file_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+    versions: dict[str, str] = {}
+    packages = data.get("packages") or {}
+    if isinstance(packages, dict):
+        for key, item in packages.items():
+            if not isinstance(item, dict) or not key.startswith("node_modules/"):
+                continue
+            name = key.removeprefix("node_modules/")
+            version = item.get("version")
+            if name and version:
+                versions[str(name)] = str(version)
+
+    dependencies = data.get("dependencies") or {}
+    if isinstance(dependencies, dict):
+        for name, item in dependencies.items():
+            if isinstance(item, dict) and item.get("version"):
+                versions.setdefault(str(name), str(item["version"]))
+
+    return versions
+
+
 def load_package_versions() -> list[dict[str, str]]:
-    package_files = [PROJECT_ROOT / "frontend" / "package.json", PROJECT_ROOT / "package.json"]
+    package_files: list[Path] = []
+    lock_files: list[Path] = []
+    for root in _package_roots():
+        package_files.extend([root / "frontend" / "package.json", root / "package.json"])
+        lock_files.extend([root / "frontend" / "package-lock.json", root / "package-lock.json"])
+    package_files = _dedupe_paths(package_files)
+    lock_files = _dedupe_paths(lock_files)
+
     versions: dict[str, str] = {}
     for file_path in package_files:
-        if not file_path.exists():
-            continue
-        data = json.loads(file_path.read_text(encoding="utf-8"))
-        versions.update(data.get("dependencies", {}))
-        versions.update(data.get("devDependencies", {}))
+        versions.update(_read_package_json_versions(file_path))
+
+    if not versions:
+        for file_path in lock_files:
+            versions.update(_read_package_lock_versions(file_path))
 
     priority = [
         "react",

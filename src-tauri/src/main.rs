@@ -21,6 +21,9 @@ use tauri::{GlobalShortcutManager, Manager};
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 struct BackendState(Mutex<Option<Child>>);
+struct AppLock {
+    path: PathBuf,
+}
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -105,6 +108,101 @@ fn focus_main_window(app: &tauri::AppHandle) {
         let _ = window.show();
         let _ = window.set_focus();
     }
+}
+
+fn app_lock_path() -> PathBuf {
+    std::env::temp_dir().join("ctrl-you").join("ctrl-you-app.lock")
+}
+
+fn process_is_alive(pid: u32) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let output = Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}")])
+            .output();
+        if let Ok(output) = output {
+            let text = String::from_utf8_lossy(&output.stdout).to_lowercase();
+            return text.contains(&pid.to_string()) && !text.contains("no tasks are running");
+        }
+        false
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+fn kill_process_tree(pid: u32) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/F", "/T"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = pid;
+    }
+}
+
+fn ask_restart_existing_instance(pid: u32) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let script = format!(
+            "Add-Type -AssemblyName PresentationFramework; \
+             $message = \"CTRL+YOU is already running.`n`nChoose Yes to close the old app and start a fresh one.`nChoose No to keep the existing app.\"; \
+             [System.Windows.MessageBox]::Show($message, 'CTRL+YOU already running', 'YesNo', 'Warning')"
+        );
+        let output = Command::new("powershell.exe")
+            .args(["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        if let Ok(output) = output {
+            let answer = String::from_utf8_lossy(&output.stdout).trim().to_lowercase();
+            return answer.contains("yes");
+        }
+        eprintln!("Could not show duplicate instance dialog for PID {pid}.");
+        false
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+fn acquire_app_lock_or_exit() -> Option<AppLock> {
+    let lock_path = app_lock_path();
+    if let Some(parent) = lock_path.parent() {
+        if let Err(error) = fs::create_dir_all(parent) {
+            eprintln!("Could not prepare app lock directory: {error}");
+        }
+    }
+
+    if let Ok(existing) = fs::read_to_string(&lock_path) {
+        if let Ok(existing_pid) = existing.trim().parse::<u32>() {
+            if existing_pid != std::process::id() && process_is_alive(existing_pid) {
+                if ask_restart_existing_instance(existing_pid) {
+                    kill_process_tree(existing_pid);
+                    thread::sleep(Duration::from_millis(900));
+                } else {
+                    std::process::exit(0);
+                }
+            }
+        }
+    }
+
+    if let Err(error) = fs::write(&lock_path, std::process::id().to_string()) {
+        eprintln!("Could not write CTRL+YOU app lock: {error}");
+        return None;
+    }
+
+    Some(AppLock { path: lock_path })
 }
 
 fn ensure_capture_script_file() -> Result<PathBuf, String> {
@@ -250,6 +348,29 @@ fn stop_packaged_backend(app: &tauri::AppHandle) {
     }
 }
 
+fn release_app_lock(app: &tauri::AppHandle) {
+    if let Some(lock) = app.try_state::<AppLock>() {
+        let should_remove = fs::read_to_string(&lock.path)
+            .map(|pid| pid.trim() == std::process::id().to_string())
+            .unwrap_or(false);
+        if should_remove {
+            let _ = fs::remove_file(&lock.path);
+        }
+    }
+}
+
+#[tauri::command]
+fn restart_app(app: tauri::AppHandle) -> Result<(), String> {
+    let exe_path = std::env::current_exe()
+        .map_err(|error| format!("Could not resolve current app executable: {error}"))?;
+    Command::new(exe_path)
+        .env("CTRL_YOU_RESTARTED", "1")
+        .spawn()
+        .map_err(|error| format!("Could not start the fresh CTRL+YOU process: {error}"))?;
+    app.exit(0);
+    Ok(())
+}
+
 fn handle_capture_shortcut(app: tauri::AppHandle) {
     thread::spawn(move || match capture_active_window() {
         Ok(payload) => {
@@ -269,8 +390,10 @@ fn handle_capture_shortcut(app: tauri::AppHandle) {
 }
 
 fn main() {
+    let app_lock = acquire_app_lock_or_exit();
     let app = tauri::Builder::default()
         .manage(BackendState(Mutex::new(None)))
+        .manage(app_lock.unwrap_or_else(|| AppLock { path: app_lock_path() }))
         .setup(|app| {
             if let Some(child) = start_packaged_backend(&app.handle()) {
                 let state = app.state::<BackendState>();
@@ -285,13 +408,14 @@ fn main() {
                 .unwrap_or_else(|error| eprintln!("Shortcut registration error: {error}"));
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![get_native_info, backend_request])
+        .invoke_handler(tauri::generate_handler![get_native_info, backend_request, restart_app])
         .build(tauri::generate_context!())
         .expect("error while running Ctrl + You");
 
     app.run(|app_handle, event| {
         if matches!(event, tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit) {
             stop_packaged_backend(app_handle);
+            release_app_lock(app_handle);
         }
     });
 }

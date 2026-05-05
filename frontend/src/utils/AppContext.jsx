@@ -10,8 +10,43 @@ import {
 const AppContext = createContext(null)
 const CURRENT_ANALYSIS_STORAGE_KEY = 'ctrl-you.current-analysis'
 const ASSISTANT_PROVIDER_STORAGE_KEY = 'ctrl-you.assistant-provider'
-const NOTIFICATIONS_STORAGE_KEY = 'ctrl-you.notifications'
-const SUPPORTED_ASSISTANT_PROVIDERS = ['auto', 'openai', 'gemini', 'local']
+const EVENT_LOG_STORAGE_KEY = 'ctrl-you.event-log.v1'
+const SUPPORTED_ASSISTANT_PROVIDERS = ['auto', 'online_db', 'openai', 'gemini', 'local']
+const SESSION_NOTIFICATION_LIMIT = 40
+const EVENT_LOG_LIMIT = 200
+const EVENT_LOG_KEYWORDS = [
+  'admin',
+  'alarm',
+  'api',
+  'assistant',
+  'backend',
+  'capture',
+  'crash',
+  'ctrl+u',
+  'dll',
+  'driver',
+  'error',
+  'failed',
+  'fix',
+  'gemini',
+  'guided',
+  'offline',
+  'openai',
+  'optimizer',
+  'provider',
+  'repair',
+  'snapshot',
+  'timer',
+  'unavailable',
+  'verification',
+]
+const EVENT_LOG_IGNORES = [
+  /^copied\b/i,
+  /^removed that chat message/i,
+  /^loaded that message/i,
+  /^marked as (worked|failed)/i,
+  /^clipboard\b/i,
+]
 
 const DEFAULT_STATUS = {
   online: false,
@@ -28,6 +63,7 @@ const DEFAULT_ASSISTANT_STATUS = {
   model: 'local-fallback',
   preferred_provider: 'auto',
   providers: {},
+  voice_engines: {},
 }
 
 function readStoredAnalysis() {
@@ -52,16 +88,26 @@ function readStoredAssistantPreference() {
   }
 }
 
-function readStoredNotifications() {
+function readStoredEventLog() {
   if (typeof window === 'undefined') return []
 
   try {
-    const raw = window.localStorage.getItem(NOTIFICATIONS_STORAGE_KEY)
+    const raw = window.localStorage.getItem(EVENT_LOG_STORAGE_KEY)
     const parsed = raw ? JSON.parse(raw) : []
-    return Array.isArray(parsed) ? parsed.slice(0, 40) : []
+    return Array.isArray(parsed) ? parsed.filter(shouldPersistEvent).slice(0, EVENT_LOG_LIMIT) : []
   } catch {
     return []
   }
+}
+
+function shouldPersistEvent(entry) {
+  const message = String(entry?.msg || '').trim()
+  if (!message) return false
+  if (EVENT_LOG_IGNORES.some((pattern) => pattern.test(message))) return false
+  if (entry?.type && entry.type !== 'success') return true
+
+  const normalized = message.toLowerCase()
+  return EVENT_LOG_KEYWORDS.some((keyword) => normalized.includes(keyword))
 }
 
 function mergeAnalysisRecord(previous, incoming) {
@@ -89,7 +135,8 @@ export function AppProvider({ children }) {
   const [currentAnalysis, setCurrentAnalysisState] = useState(() => readStoredAnalysis())
   const [assistantPreference, setAssistantPreferenceState] = useState(() => readStoredAssistantPreference())
   const [notification, setNotification] = useState(null)
-  const [notifications, setNotifications] = useState(() => readStoredNotifications())
+  const [notifications, setNotifications] = useState([])
+  const [eventLog, setEventLog] = useState(() => readStoredEventLog())
   const [notificationsOpen, setNotificationsOpen] = useState(false)
   const [backendStatus, setBackendStatus] = useState(DEFAULT_STATUS)
   const [assistantStatus, setAssistantStatus] = useState(DEFAULT_ASSISTANT_STATUS)
@@ -170,7 +217,10 @@ export function AppProvider({ children }) {
     }
 
     setNotification({ msg, type })
-    setNotifications((prev) => [entry, ...prev].slice(0, 40))
+    setNotifications((prev) => [entry, ...prev].slice(0, SESSION_NOTIFICATION_LIMIT))
+    if (shouldPersistEvent(entry)) {
+      setEventLog((prev) => [entry, ...prev].slice(0, EVENT_LOG_LIMIT))
+    }
     timeoutRef.current = window.setTimeout(() => setNotification(null), 3500)
   }, [notificationsOpen])
 
@@ -199,6 +249,14 @@ export function AppProvider({ children }) {
   const clearNotificationHistory = useCallback(() => {
     setNotifications([])
     setNotificationsOpen(false)
+  }, [])
+
+  const dismissEventLogItem = useCallback((id) => {
+    setEventLog((prev) => prev.filter((item) => item.id !== id))
+  }, [])
+
+  const clearEventLog = useCallback(() => {
+    setEventLog([])
   }, [])
 
   const refreshEverything = useCallback(async ({ silent = false } = {}) => {
@@ -295,11 +353,11 @@ export function AppProvider({ children }) {
     if (typeof window === 'undefined') return
 
     try {
-      window.localStorage.setItem(NOTIFICATIONS_STORAGE_KEY, JSON.stringify(notifications.slice(0, 40)))
+      window.localStorage.setItem(EVENT_LOG_STORAGE_KEY, JSON.stringify(eventLog.slice(0, EVENT_LOG_LIMIT)))
     } catch {
       // Ignore storage errors.
     }
-  }, [notifications])
+  }, [eventLog])
 
   const prependHistoryEntry = useCallback((entry) => {
     setHistory((prev) => {
@@ -364,11 +422,14 @@ export function AppProvider({ children }) {
       setAssistantPreference,
       notification,
       notifications,
+      eventLog,
       notificationsOpen,
       toggleNotifications,
       closeNotifications,
       dismissNotificationItem,
       clearNotificationHistory,
+      dismissEventLogItem,
+      clearEventLog,
       markNotificationsRead,
       showNotification,
       backendStatus,
@@ -380,10 +441,10 @@ export function AppProvider({ children }) {
     }}>
       {children}
       {notification && (
-        <div className={`fixed bottom-6 right-6 z-50 flex items-center gap-3 px-4 py-3 rounded-lg border text-sm font-mono animate-slide-up
+        <div className={`fixed top-6 right-6 z-[9999] flex max-w-[420px] items-center gap-3 rounded-lg border px-4 py-3 text-sm font-mono shadow-[0_20px_60px_rgba(0,0,0,0.35)] backdrop-blur-xl animate-slide-up
           ${notification.type === 'success'
-            ? 'bg-[#06D6A0]/10 border-[#06D6A0]/30 text-[#06D6A0]'
-            : 'bg-[#FF4D4D]/10 border-[#FF4D4D]/30 text-[#FF4D4D]'
+            ? 'bg-[#071A17]/95 border-[#06D6A0]/35 text-[#8FFFEF]'
+            : 'bg-[#210B0F]/95 border-[#FF4D4D]/35 text-[#FF9A9A]'
           }`}
         >
           <span>{notification.type === 'success' ? 'OK' : 'ERR'}</span>

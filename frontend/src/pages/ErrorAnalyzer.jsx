@@ -2,7 +2,14 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Search, Loader2, Copy, CheckCheck, ChevronRight, Terminal, ImagePlus, Trash2, ExternalLink, FolderOpen, Wrench, Play } from 'lucide-react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import SeverityBadge from '../components/SeverityBadge'
-import { analyzeError, analyzeErrorImage, resolveExecutablePathFromHints } from '../utils/api'
+import {
+  analyzeError,
+  analyzeErrorImage,
+  getDependencyDoctorReport,
+  getRepairIntelligence,
+  resolveExecutablePathFromHints,
+  runAssistantAction,
+} from '../utils/api'
 import { useApp } from '../utils/AppContext'
 
 function isPackagedDesktopApp() {
@@ -176,13 +183,21 @@ export default function ErrorAnalyzer() {
   const [loading, setLoading] = useState(false)
   const [analysisStage, setAnalysisStage] = useState(0)
   const [copied, setCopied] = useState(false)
+  const [repairIntelligence, setRepairIntelligence] = useState(null)
+  const [repairIntelligenceLoading, setRepairIntelligenceLoading] = useState(false)
+  const [repairIntelligenceError, setRepairIntelligenceError] = useState('')
+  const [dependencyDoctor, setDependencyDoctor] = useState(null)
+  const [dependencyDoctorLoading, setDependencyDoctorLoading] = useState(false)
+  const [dependencyDoctorError, setDependencyDoctorError] = useState('')
+  const [dependencyActionKey, setDependencyActionKey] = useState('')
   const [pastedImage, setPastedImage] = useState(null)
   const [shortcutContext, setShortcutContext] = useState(null)
   const [selectedExecutablePath, setSelectedExecutablePath] = useState('')
   const consumedShortcutRef = useRef(null)
+  const intelligenceRequestRef = useRef(0)
   const shortcutHelpText = isPackagedDesktopApp()
-    ? 'Shortcut help: `Ctrl+1..7` switches workspace tabs, and `Ctrl+U` captures the active window straight into Analyzer.'
-    : 'Shortcut help: `Ctrl+1..7` switches workspace tabs, and `Ctrl+U` captures a selected window or screen straight into Analyzer.'
+    ? 'Shortcut help: `Ctrl+1..9` switches workspace tabs, and `Ctrl+U` captures the active window straight into Analyzer.'
+    : 'Shortcut help: `Ctrl+1..9` switches workspace tabs, and `Ctrl+U` captures a selected window or screen straight into Analyzer.'
   const resultTargetExecutablePath = String(result?.targetExecutablePath || selectedExecutablePath || '').trim()
   const resultLooksLikeDllRepair = useMemo(() => {
     const haystack = `${result?.errorMessage || ''}\n${result?.explanation || ''}\n${result?.fix || ''}`
@@ -452,12 +467,99 @@ export default function ErrorAnalyzer() {
     })
   }
 
+  async function handleDependencyAction(item) {
+    const action = item?.action
+    if (!action?.id) return
+
+    const actionKey = `${item.key}:${action.id}`
+    setDependencyActionKey(actionKey)
+    try {
+      const result = await runAssistantAction('dependency_doctor', action.id, {
+        approved: true,
+        asAdmin: Boolean(action.requires_admin),
+        params: action.params || {},
+      })
+      showNotification(result.output || `${action.label} was sent to your PC.`, result.status === 'failed' ? 'error' : 'success')
+    } catch (error) {
+      showNotification(error.message || `Could not start ${action.label}.`, 'error')
+    } finally {
+      setDependencyActionKey('')
+    }
+  }
+
   const severityColor = {
     critical: '#FF4D4D',
     warning: '#FFD166',
     info: '#3B82F6',
     success: '#06D6A0',
   }[result?.severity] || '#8892A4'
+
+  useEffect(() => {
+    if (!result) {
+      setRepairIntelligence(null)
+      setRepairIntelligenceLoading(false)
+      setRepairIntelligenceError('')
+      setDependencyDoctor(null)
+      setDependencyDoctorLoading(false)
+      setDependencyDoctorError('')
+      return undefined
+    }
+
+    const requestId = Date.now()
+    intelligenceRequestRef.current = requestId
+    setRepairIntelligenceLoading(true)
+    setRepairIntelligenceError('')
+    setDependencyDoctorLoading(true)
+    setDependencyDoctorError('')
+
+    const payload = {
+      issueText: result.errorMessage || result.extractedText || '',
+      issueExplanation: result.explanation || '',
+      exePath: resultTargetExecutablePath,
+    }
+
+    void (async () => {
+      try {
+        const intelligence = await getRepairIntelligence({ ...payload, hours: 36, limit: 6 })
+        if (intelligenceRequestRef.current === requestId) {
+          setRepairIntelligence(intelligence)
+        }
+      } catch (error) {
+        if (intelligenceRequestRef.current === requestId) {
+          setRepairIntelligence(null)
+          setRepairIntelligenceError(error.message || 'Could not load Windows evidence.')
+        }
+      } finally {
+        if (intelligenceRequestRef.current === requestId) {
+          setRepairIntelligenceLoading(false)
+        }
+      }
+    })()
+
+    void (async () => {
+      try {
+        const dependencyReport = await getDependencyDoctorReport(payload)
+        if (intelligenceRequestRef.current === requestId) {
+          setDependencyDoctor(dependencyReport)
+        }
+      } catch (error) {
+        if (intelligenceRequestRef.current === requestId) {
+          setDependencyDoctor(null)
+          setDependencyDoctorError(error.message || 'Could not load dependency doctor results.')
+        }
+      } finally {
+        if (intelligenceRequestRef.current === requestId) {
+          setDependencyDoctorLoading(false)
+        }
+      }
+    })()
+
+    return () => {
+      if (intelligenceRequestRef.current === requestId) {
+        intelligenceRequestRef.current = 0
+      }
+    }
+  }, [result, resultTargetExecutablePath])
 
   return (
     <div className="space-y-5 animate-fade-in max-w-3xl">
@@ -688,6 +790,164 @@ export default function ErrorAnalyzer() {
                   </a>
                 ))}
               </div>
+            </div>
+          )}
+
+          {(repairIntelligenceLoading || repairIntelligence || repairIntelligenceError) && (
+            <div className="card p-4 space-y-4">
+              <div className="flex items-center justify-between gap-3">
+                <div className="text-[10px] font-mono text-[#4A5568] tracking-widest">SYSTEM EVIDENCE</div>
+                {repairIntelligenceLoading && (
+                  <div className="inline-flex items-center gap-2 text-[10px] font-mono text-[#4A5568]">
+                    <Loader2 size={11} className="animate-spin" />
+                    Reading Event Viewer + Reliability Monitor
+                  </div>
+                )}
+              </div>
+
+              {repairIntelligence?.summary && (
+                <div className="rounded-lg border border-[#1E2433] bg-[#0A0C10] px-3 py-3 text-xs text-[#E8ECF4] leading-relaxed">
+                  {repairIntelligence.summary}
+                </div>
+              )}
+
+              {repairIntelligenceError && (
+                <div className="text-xs font-mono text-[#FF4D4D]">{repairIntelligenceError}</div>
+              )}
+
+              {repairIntelligence && (
+                <div className="grid gap-3 md:grid-cols-3">
+                  <div className="rounded-lg border border-[#1E2433] bg-[#0A0C10] p-3 space-y-2">
+                    <div className="text-[10px] font-mono text-[#4A5568] tracking-widest">EVENT VIEWER</div>
+                    {repairIntelligence.event_viewer?.length > 0 ? repairIntelligence.event_viewer.map((entry, index) => (
+                      <div key={`${entry.timestamp}-${entry.event_id}-${index}`} className="rounded-lg border border-[#1E2433] bg-[#05070A] p-2.5">
+                        <div className="text-[11px] text-[#E8ECF4] break-words">{entry.provider || entry.log_name || 'Event'}</div>
+                        <div className="text-[10px] font-mono text-[#4A5568] mt-1">
+                          {entry.level || 'signal'} • event {entry.event_id || 'n/a'}
+                        </div>
+                        <div className="text-[11px] text-[#AAB4C5] mt-2 leading-relaxed">{entry.message}</div>
+                      </div>
+                    )) : (
+                      <div className="text-[11px] font-mono text-[#4A5568]">No recent Event Viewer signals matched this issue strongly.</div>
+                    )}
+                  </div>
+
+                  <div className="rounded-lg border border-[#1E2433] bg-[#0A0C10] p-3 space-y-2">
+                    <div className="text-[10px] font-mono text-[#4A5568] tracking-widest">RELIABILITY MONITOR</div>
+                    {repairIntelligence.reliability?.length > 0 ? repairIntelligence.reliability.map((entry, index) => (
+                      <div key={`${entry.timestamp}-${entry.event_id}-${index}`} className="rounded-lg border border-[#1E2433] bg-[#05070A] p-2.5">
+                        <div className="text-[11px] text-[#E8ECF4] break-words">{entry.product || entry.provider || 'Reliability signal'}</div>
+                        <div className="text-[10px] font-mono text-[#4A5568] mt-1">{entry.event_id || 'event'} • {entry.timestamp ? new Date(entry.timestamp).toLocaleString() : 'recent'}</div>
+                        <div className="text-[11px] text-[#AAB4C5] mt-2 leading-relaxed">{entry.message}</div>
+                      </div>
+                    )) : (
+                      <div className="text-[11px] font-mono text-[#4A5568]">No recent Reliability Monitor record matched this issue strongly.</div>
+                    )}
+                  </div>
+
+                  <div className="rounded-lg border border-[#1E2433] bg-[#0A0C10] p-3 space-y-2">
+                    <div className="text-[10px] font-mono text-[#4A5568] tracking-widest">RECENT CHANGES</div>
+                    {repairIntelligence.recent_changes?.length > 0 ? repairIntelligence.recent_changes.map((entry, index) => (
+                      <div key={`${entry.kind}-${entry.installed_on}-${index}`} className="rounded-lg border border-[#1E2433] bg-[#05070A] p-2.5">
+                        <div className="text-[11px] text-[#E8ECF4] break-words">{entry.title || entry.kind}</div>
+                        <div className="text-[10px] font-mono text-[#4A5568] mt-1">{entry.kind} • {entry.installed_on ? new Date(entry.installed_on).toLocaleString() : 'recent'}</div>
+                        <div className="text-[11px] text-[#AAB4C5] mt-2 leading-relaxed">{entry.description || entry.detail || 'Recent change detected.'}</div>
+                      </div>
+                    )) : (
+                      <div className="text-[11px] font-mono text-[#4A5568]">No recent update or installer event stood out.</div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {(dependencyDoctorLoading || dependencyDoctor || dependencyDoctorError) && (
+            <div className="card p-4 space-y-4">
+              <div className="flex items-center justify-between gap-3">
+                <div className="text-[10px] font-mono text-[#4A5568] tracking-widest">DEPENDENCY DOCTOR</div>
+                {dependencyDoctorLoading && (
+                  <div className="inline-flex items-center gap-2 text-[10px] font-mono text-[#4A5568]">
+                    <Loader2 size={11} className="animate-spin" />
+                    Checking runtimes and app prerequisites
+                  </div>
+                )}
+              </div>
+
+              {dependencyDoctor?.summary && (
+                <div className="rounded-lg border border-[#1E2433] bg-[#0A0C10] px-3 py-3 text-xs text-[#E8ECF4] leading-relaxed">
+                  {dependencyDoctor.summary}
+                </div>
+              )}
+
+              {dependencyDoctorError && (
+                <div className="text-xs font-mono text-[#FF4D4D]">{dependencyDoctorError}</div>
+              )}
+
+              {dependencyDoctor?.matches?.length > 0 && (
+                <div className="space-y-3">
+                  {dependencyDoctor.matches.map((item) => {
+                    const actionKey = `${item.key}:${item.action?.id || ''}`
+                    const busy = dependencyActionKey === actionKey
+                    return (
+                      <div key={item.key} className="rounded-lg border border-[#1E2433] bg-[#0A0C10] p-3 space-y-3">
+                        <div className="flex items-center justify-between gap-3 flex-wrap">
+                          <div>
+                            <div className="text-sm text-[#E8ECF4]">{item.label}</div>
+                            <div className="text-[10px] font-mono text-[#4A5568] mt-1">
+                              {item.status} • confidence {item.confidence || 0}%
+                            </div>
+                          </div>
+                          {item.action?.id && (
+                            <button
+                              onClick={() => handleDependencyAction(item)}
+                              disabled={busy}
+                              className="inline-flex items-center gap-2 px-3 py-2 rounded-lg bg-[#00F5D4]/10 border border-[#00F5D4]/25 text-[#00F5D4] text-[11px] font-mono hover:bg-[#00F5D4]/20 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+                            >
+                              {busy ? <Loader2 size={11} className="animate-spin" /> : <Play size={11} />}
+                              {busy ? 'Running…' : item.action.label || 'Run suggested action'}
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="text-xs text-[#AAB4C5] leading-relaxed">{item.reason}</div>
+
+                        {item.installed_detail && (
+                          <div className="text-[11px] font-mono text-[#7BE3C2]">{item.installed_detail}</div>
+                        )}
+
+                        {item.notes?.length > 0 && (
+                          <ul className="space-y-2">
+                            {item.notes.map((note, index) => (
+                              <li key={`${item.key}-note-${index}`} className="flex items-start gap-2 text-xs text-[#8892A4]">
+                                <ChevronRight size={12} className="text-[#00F5D4] mt-0.5 flex-shrink-0" />
+                                {note}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+
+                        {item.links?.length > 0 && (
+                          <div className="flex flex-wrap gap-2">
+                            {item.links.map((link, index) => (
+                              <a
+                                key={`${item.key}-${link.url}-${index}`}
+                                href={link.url}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[#1E2433] bg-[#05070A] text-[10px] font-mono text-[#AAB4C5] hover:border-[#00F5D4]/25 hover:text-[#E8ECF4] transition-colors"
+                              >
+                                <ExternalLink size={11} />
+                                {link.label}
+                              </a>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
             </div>
           )}
 

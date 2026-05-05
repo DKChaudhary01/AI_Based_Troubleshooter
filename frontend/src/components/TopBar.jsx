@@ -4,6 +4,7 @@ import {
   Bell,
   RefreshCw,
   Trash2,
+  UserCircle2,
 } from 'lucide-react'
 import { useApp } from '../utils/AppContext'
 
@@ -13,7 +14,57 @@ const PAGE_TITLES = {
   '/analyzer': { title: 'Issue Analyzer', subtitle: 'Parse text or screenshots into a guided diagnosis' },
   '/autofix': { title: 'Guided Fix Plan', subtitle: 'Review the safest remediation sequence' },
   '/system': { title: 'System Information', subtitle: 'Environment, runtime, and machine details' },
+  '/driver-booster': { title: 'Driver Booster', subtitle: 'Driver health, hardware IDs, and official update paths' },
   '/history': { title: 'History', subtitle: 'Previous diagnoses, fixes, and assistant memory' },
+  '/event-viewer': { title: 'Logs', subtitle: 'Persistent priority events across sessions' },
+  '/optimizer': { title: 'Optimizer', subtitle: 'Free space, trim background load, and tidy stale app entries' },
+}
+const PROFILE_AVATAR_STORAGE_KEY = 'ctrl-you.profile-avatar.v1'
+
+function readStoredAvatar() {
+  if (typeof window === 'undefined') return ''
+  try {
+    return window.localStorage.getItem(PROFILE_AVATAR_STORAGE_KEY) || ''
+  } catch {
+    return ''
+  }
+}
+
+function imageFileToAvatarDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    if (!file?.type?.startsWith('image/')) {
+      reject(new Error('Choose an image file for the profile picture.'))
+      return
+    }
+
+    const reader = new FileReader()
+    reader.onerror = () => reject(new Error('Could not read that image file.'))
+    reader.onload = () => {
+      const image = new Image()
+      image.onerror = () => reject(new Error('Could not load that image file.'))
+      image.onload = () => {
+        const size = 256
+        const canvas = document.createElement('canvas')
+        canvas.width = size
+        canvas.height = size
+        const context = canvas.getContext('2d')
+        if (!context) {
+          reject(new Error('Could not prepare profile image.'))
+          return
+        }
+
+        const scale = Math.max(size / image.width, size / image.height)
+        const width = image.width * scale
+        const height = image.height * scale
+        const x = (size - width) / 2
+        const y = (size - height) / 2
+        context.drawImage(image, x, y, width, height)
+        resolve(canvas.toDataURL('image/png'))
+      }
+      image.src = reader.result
+    }
+    reader.readAsDataURL(file)
+  })
 }
 
 export default function TopBar() {
@@ -21,6 +72,8 @@ export default function TopBar() {
   const page = PAGE_TITLES[location.pathname] || { title: 'CTRL+YOU', subtitle: '' }
   const [time, setTime] = useState(new Date())
   const [checking, setChecking] = useState(false)
+  const [avatarDataUrl, setAvatarDataUrl] = useState(() => readStoredAvatar())
+  const [avatarDragActive, setAvatarDragActive] = useState(false)
   const {
     backendStatus,
     clearNotificationHistory,
@@ -29,9 +82,11 @@ export default function TopBar() {
     notifications,
     notificationsOpen,
     refreshEverything,
+    showNotification,
     toggleNotifications,
   } = useApp()
   const notificationsRef = useRef(null)
+  const avatarInputRef = useRef(null)
 
   useEffect(() => {
     const id = window.setInterval(() => setTime(new Date()), 1000)
@@ -61,16 +116,42 @@ export default function TopBar() {
     }
   }
 
+  async function updateAvatarFromFile(file) {
+    try {
+      const dataUrl = await imageFileToAvatarDataUrl(file)
+      setAvatarDataUrl(dataUrl)
+      window.localStorage.setItem(PROFILE_AVATAR_STORAGE_KEY, dataUrl)
+      showNotification('Profile picture updated locally.')
+    } catch (error) {
+      showNotification(error.message || 'Could not update profile picture.', 'error')
+    }
+  }
+
+  function handleAvatarInputChange(event) {
+    const [file] = Array.from(event.target.files || [])
+    event.target.value = ''
+    if (file) {
+      void updateAvatarFromFile(file)
+    }
+  }
+
+  function handleAvatarDrop(event) {
+    event.preventDefault()
+    event.stopPropagation()
+    setAvatarDragActive(false)
+    const [file] = Array.from(event.dataTransfer?.files || [])
+    if (file) {
+      void updateAvatarFromFile(file)
+    }
+  }
+
   const unreadCount = notifications.filter((item) => !item.read).length
 
   return (
-    <header className="relative z-[70] border-b border-[#1A2432] bg-[#0A0F16]/88 px-5 py-4 backdrop-blur-sm">
-      <div className="flex items-center justify-between gap-4">
+    <header className="relative z-[70] flex h-[86px] items-center border-b border-[#1A2432] bg-[#0A0F16]/88 px-5 backdrop-blur-sm">
+      <div className="flex w-full items-center justify-between gap-4">
         <div className="flex min-w-0 items-center gap-3">
           <div className="min-w-0">
-            <div className="text-[10px] font-mono tracking-[0.22em] text-[#4F8CFF]">
-              {location.pathname === '/chat' ? '// CHAT WORKSPACE' : '// CTRL + YOU'}
-            </div>
             <h1 className="truncate text-lg font-semibold tracking-tight text-[#E8ECF4]">{page.title}</h1>
             <p className="truncate text-[12px] text-[#6D7A90]">{page.subtitle}</p>
           </div>
@@ -84,26 +165,26 @@ export default function TopBar() {
           <button
             onClick={refreshStatus}
             disabled={checking}
-            className="flex h-10 w-10 items-center justify-center rounded-2xl border border-[#1E2433] bg-[#10141D] text-[#8892A4] transition-colors hover:border-[#2A3244] hover:text-[#E8ECF4] disabled:cursor-not-allowed disabled:opacity-50"
+            className="flex h-11 w-11 items-center justify-center rounded-2xl border border-[#1E2433] bg-[#10141D] text-[#8892A4] transition-colors hover:border-[#2A3244] hover:text-[#E8ECF4] disabled:cursor-not-allowed disabled:opacity-50"
             title={checking ? 'Refreshing...' : 'Refresh backend, assistant, and history'}
           >
-            <RefreshCw size={14} className={checking ? 'animate-spin' : ''} />
+            <RefreshCw size={15} className={checking ? 'animate-spin' : ''} />
           </button>
 
           <div className="relative" ref={notificationsRef}>
             <button
               onClick={toggleNotifications}
-              className="relative flex h-10 w-10 items-center justify-center rounded-2xl border border-[#1E2433] bg-[#10141D] text-[#8892A4] transition-colors hover:border-[#2A3244] hover:text-[#E8ECF4]"
+              className="relative flex h-11 w-11 items-center justify-center rounded-2xl border border-[#1E2433] bg-[#10141D] text-[#8892A4] transition-colors hover:border-[#2A3244] hover:text-[#E8ECF4]"
               title="Notifications"
               aria-expanded={notificationsOpen}
             >
-              <Bell size={14} />
+              <Bell size={15} />
               {unreadCount > 0 ? (
                 <span className="absolute -top-1 -right-1 min-w-[16px] rounded-full bg-[#FF4D4D] px-1 text-[9px] font-mono leading-4 text-white">
                   {Math.min(unreadCount, 9)}
                 </span>
               ) : backendStatus.online ? (
-                <span className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-[#06D6A0]" />
+                <span className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-[#06D6A0]" />
               ) : null}
             </button>
 
@@ -150,6 +231,34 @@ export default function TopBar() {
             )}
           </div>
 
+          <button
+            type="button"
+            onClick={() => avatarInputRef.current?.click()}
+            onDragEnter={(event) => {
+              event.preventDefault()
+              setAvatarDragActive(true)
+            }}
+            onDragOver={(event) => event.preventDefault()}
+            onDragLeave={() => setAvatarDragActive(false)}
+            onDrop={handleAvatarDrop}
+            className={`relative flex h-11 w-11 items-center justify-center overflow-hidden rounded-2xl border bg-[#10141D] text-[#8892A4] transition-colors hover:border-[#4F8CFF]/35 hover:text-[#B6D3FF] ${
+              avatarDragActive ? 'border-[#00F5D4]/60 ring-2 ring-[#00F5D4]/20' : 'border-[#1E2433]'
+            }`}
+            title="Click to choose a profile picture, or drag and drop an image here. Sign-in comes later."
+          >
+            {avatarDataUrl ? (
+              <img src={avatarDataUrl} alt="Profile" className="h-full w-full object-cover" />
+            ) : (
+              <UserCircle2 size={16} />
+            )}
+          </button>
+          <input
+            ref={avatarInputRef}
+            type="file"
+            accept="image/*"
+            className="hidden"
+            onChange={handleAvatarInputChange}
+          />
         </div>
       </div>
     </header>

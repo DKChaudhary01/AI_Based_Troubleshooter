@@ -17,11 +17,22 @@ from assistant import (
     capture_response_feedback_improvement,
     chat_reply,
     extract_error_text_from_image,
+    provider_key_settings,
+    save_provider_key,
     synthesize_speech,
     transcribe_audio,
 )
-from assistant_automation import ensure_scheduler_running
+from assistant_automation import (
+    cancel_automation,
+    create_alarm,
+    create_routine,
+    create_timer,
+    ensure_scheduler_running,
+    list_automations,
+)
 from assistant_store import feedback_action, feedback_response, init_assistant_db, record_action_run
+from custom_tools import delete_custom_tool, list_custom_tools, save_custom_tool
+from deep_clean import deep_clean_memory, run_deep_clean, scan_deep_clean
 from download_automation import (
     close_remote_browser_session,
     load_download_policy,
@@ -34,7 +45,21 @@ from download_automation import (
 )
 from fixes import build_fix_steps, resolve_fix_context
 from optimizer import run_optimizer_tasks, scan_optimizer_overview
+from repair_intelligence import (
+    collect_repair_intelligence,
+    create_repair_snapshot,
+    diagnose_dependencies,
+    resolve_driver_health,
+    restore_repair_snapshot,
+    verify_repair_outcome,
+)
 from rules import analyze_error_text
+from self_improvement import (
+    delete_self_improvement,
+    list_self_improvements,
+    save_self_improvement,
+    update_self_improvement_status,
+)
 from store import (
     average_fix_time,
     clear_history,
@@ -61,8 +86,8 @@ from system_probe import (
 )
 
 SERVICE_START_MONOTONIC = time.monotonic()
-IMAGE_DATA_URL_RE = re.compile(r"^data:(?P<mime>image/[\w.+-]+);base64,(?P<data>.+)$")
-AUDIO_DATA_URL_RE = re.compile(r"^data:(?P<mime>audio/[\w.+-]+);base64,(?P<data>.+)$")
+IMAGE_DATA_URL_RE = re.compile(r"^data:(?P<mime>image/[\w.+-]+)(?:;[\w.+-]+=[^;,]+)*;base64,(?P<data>.+)$")
+AUDIO_DATA_URL_RE = re.compile(r"^data:(?P<mime>audio/[\w.+-]+)(?:;[\w.+-]+=[^;,]+)*;base64,(?P<data>.+)$")
 AUTOSTART_BATCH_NAME = "CTRL+YOU Launch.bat"
 
 
@@ -132,13 +157,13 @@ def _candidate_launch_targets() -> list[Path]:
     home = Path.home()
     project_root = Path(__file__).resolve().parents[1]
     return [
+        Path(r"D:\Softwares\ctrl+you\src-tauri\target\release\CTRL+YOU.exe"),
+        project_root / "src-tauri" / "target" / "release" / "CTRL+YOU.exe",
+        Path(r"D:\Softwares\ctrl+you\src-tauri\target\debug\CTRL+YOU.exe"),
+        project_root / "src-tauri" / "target" / "debug" / "CTRL+YOU.exe",
         home / "OneDrive" / "Desktop" / "CTRL+YOU Relaunch Stack.bat",
         home / "Desktop" / "CTRL+YOU Relaunch Stack.bat",
         project_root / "scripts" / "relaunch-stack.ps1",
-        Path(r"D:\Softwares\ctrl+you\src-tauri\target\debug\CTRL+YOU.exe"),
-        Path(r"D:\Softwares\ctrl+you\src-tauri\target\release\CTRL+YOU.exe"),
-        project_root / "src-tauri" / "target" / "debug" / "CTRL+YOU.exe",
-        project_root / "src-tauri" / "target" / "release" / "CTRL+YOU.exe",
     ]
 
 
@@ -309,6 +334,30 @@ class AssistantStatusResponse(BaseModel):
     model: str
     preferred_provider: str = "auto"
     providers: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    voice_engines: dict[str, dict[str, Any]] = Field(default_factory=dict)
+
+
+class ProviderKeySettingsResponse(BaseModel):
+    config_path: str
+    providers: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    restart_recommended: bool = False
+
+
+class ProviderKeySaveRequest(BaseModel):
+    provider: str
+    api_key: str = ""
+    clear: bool = False
+
+
+class ProviderKeySaveResponse(BaseModel):
+    provider: str
+    key_name: str
+    config_path: str
+    configured: bool
+    masked: str = ""
+    status: dict[str, Any] = Field(default_factory=dict)
+    restart_recommended: bool = False
+    message: str = ""
 
 
 class AssistantActionModel(BaseModel):
@@ -388,12 +437,15 @@ class AssistantSpeechRequest(BaseModel):
     text: str
     provider: str = "auto"
     voice_profile: str = "neutral"
+    voice_engine: str = "auto"
 
 
 class AssistantSpeechResponse(BaseModel):
     audio_data: str
     provider: str
     model: str
+    engine: str = "openai"
+    message: str = ""
 
 
 class AutoStartRequest(BaseModel):
@@ -426,6 +478,103 @@ class ExecutableResolveResponse(BaseModel):
     candidate: str = ""
 
 
+class AutomationEntryModel(BaseModel):
+    id: str
+    kind: str
+    label: str
+    created_at: str = ""
+    target_at: str = ""
+    status: str = ""
+    delivery: str = ""
+    task_name: str = ""
+    schedule_kind: str = ""
+    time_hhmm: str = ""
+    days: list[str] = Field(default_factory=list)
+    action_label: str = ""
+    script_path: str = ""
+
+
+class AutomationsResponse(BaseModel):
+    entries: list[AutomationEntryModel] = Field(default_factory=list)
+
+
+class AutomationMutationResponse(BaseModel):
+    entry: dict[str, Any] = Field(default_factory=dict)
+    message: str = ""
+    status: str = "completed"
+
+
+class AutomationTimerRequest(BaseModel):
+    seconds: int = Field(default=60, ge=1, le=86400)
+    label: str = ""
+
+
+class AutomationAlarmRequest(BaseModel):
+    time_iso: str
+    label: str = ""
+
+
+class AutomationRoutineRequest(BaseModel):
+    label: str = ""
+    schedule_kind: str = "daily"
+    time_hhmm: str
+    days: list[str] = Field(default_factory=list)
+    action_id: str
+    action_params: dict[str, Any] = Field(default_factory=dict)
+
+
+class AutomationCancelRequest(BaseModel):
+    kind: str = ""
+    query: str = ""
+
+
+class CustomToolModel(BaseModel):
+    id: str = ""
+    label: str
+    summary: str = ""
+    kind: str
+    aliases: list[str] = Field(default_factory=list)
+    requires_admin: bool = False
+    risk: str = "low"
+    command: list[str] = Field(default_factory=list)
+    script: str = ""
+    target: str = ""
+    parameter_fields: list[str] = Field(default_factory=list)
+    is_custom_tool: bool = True
+
+
+class CustomToolsResponse(BaseModel):
+    tools: list[CustomToolModel] = Field(default_factory=list)
+
+
+class SelfImprovementModel(BaseModel):
+    id: str = ""
+    title: str
+    summary: str = ""
+    status: str = "planned"
+    priority: str = "medium"
+    source: str = "manual"
+    tags: list[str] = Field(default_factory=list)
+    suggested_changes: list[str] = Field(default_factory=list)
+    feedback_count: int = 0
+    last_feedback_at: str = ""
+    created_at: str = ""
+    updated_at: str = ""
+
+
+class SelfImprovementsResponse(BaseModel):
+    items: list[SelfImprovementModel] = Field(default_factory=list)
+
+
+class QueryRequest(BaseModel):
+    query: str
+
+
+class SelfImprovementStatusRequest(BaseModel):
+    query: str
+    status: str
+
+
 class LocalDllRepairRequest(BaseModel):
     exe_path: str
     issue_text: str = ""
@@ -449,6 +598,40 @@ class RemoteBrowserLaunchRequest(BaseModel):
     issue_text: str = ""
     issue_explanation: str = ""
     dll_name: str = ""
+
+
+class RepairIntelligenceRequest(BaseModel):
+    issue_text: str = ""
+    issue_explanation: str = ""
+    exe_path: str = ""
+    hours: int = 24
+    limit: int = 8
+
+
+class DependencyDoctorRequest(BaseModel):
+    issue_text: str = ""
+    issue_explanation: str = ""
+    exe_path: str = ""
+
+
+class SnapshotRequest(BaseModel):
+    label: str = ""
+    issue_text: str = ""
+    issue_explanation: str = ""
+    exe_path: str = ""
+    registry_paths: list[str] = Field(default_factory=list)
+    extra_paths: list[str] = Field(default_factory=list)
+
+
+class SnapshotRestoreRequest(BaseModel):
+    snapshot_id: str = ""
+    snapshot_path: str = ""
+
+
+class VerificationRequest(BaseModel):
+    exe_path: str
+    issue_text: str = ""
+    issue_explanation: str = ""
 
 
 class OptimizerOverviewResponse(BaseModel):
@@ -482,6 +665,16 @@ class OptimizerRunResponse(BaseModel):
     ran_at: str
     results: list[OptimizerRunResult]
     overview: OptimizerOverviewResponse
+
+
+class DeepCleanScanRequest(BaseModel):
+    drive: str = ""
+    risk_mode: str = "safe"
+
+
+class DeepCleanRunRequest(BaseModel):
+    scan_id: str
+    candidate_ids: list[str] = Field(default_factory=list)
 
 
 app = FastAPI(
@@ -583,6 +776,19 @@ def get_assistant_status(provider: str = Query(default="auto")) -> dict[str, Any
     return assistant_status(provider)
 
 
+@app.get("/assistant/provider-keys", response_model=ProviderKeySettingsResponse)
+def get_assistant_provider_keys() -> dict[str, Any]:
+    return provider_key_settings()
+
+
+@app.post("/assistant/provider-keys", response_model=ProviderKeySaveResponse)
+def set_assistant_provider_key(request: ProviderKeySaveRequest) -> dict[str, Any]:
+    try:
+        return save_provider_key(request.provider, request.api_key, clear=request.clear)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
 @app.post("/assistant/chat", response_model=AssistantChatResponse)
 def assistant_chat(request: AssistantChatRequest) -> dict[str, Any]:
     message = request.message.strip()
@@ -660,6 +866,124 @@ def assistant_response_feedback(request: AssistantResponseFeedbackRequest) -> di
     return {"stored": True, "improvement": improvement}
 
 
+@app.get("/assistant/automations", response_model=AutomationsResponse)
+def get_assistant_automations(kind: str = Query(default="")) -> dict[str, Any]:
+    return list_automations(kind)
+
+
+@app.post("/assistant/automations/timer", response_model=AutomationMutationResponse)
+def create_assistant_timer(request: AutomationTimerRequest) -> dict[str, Any]:
+    try:
+        payload = create_timer(request.seconds, request.label)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {
+        "entry": payload.get("entry") or {},
+        "message": payload.get("message") or "Timer created.",
+        "status": "completed",
+    }
+
+
+@app.post("/assistant/automations/alarm", response_model=AutomationMutationResponse)
+def create_assistant_alarm(request: AutomationAlarmRequest) -> dict[str, Any]:
+    try:
+        payload = create_alarm(request.time_iso, request.label)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {
+        "entry": payload.get("entry") or {},
+        "message": payload.get("message") or "Alarm created.",
+        "status": "completed",
+    }
+
+
+@app.post("/assistant/automations/routine", response_model=AutomationMutationResponse)
+def create_assistant_routine(request: AutomationRoutineRequest) -> dict[str, Any]:
+    result = execute_action(
+        "schedule.create_routine",
+        approved=True,
+        as_admin=False,
+        params={
+            "label": request.label,
+            "schedule_kind": request.schedule_kind,
+            "time_hhmm": request.time_hhmm,
+            "days": request.days,
+            "action_id": request.action_id,
+            "action_params": request.action_params,
+        },
+    )
+    if result.get("status") not in {"completed", "admin_requested"}:
+        raise HTTPException(status_code=400, detail=result.get("output") or "Routine could not be created.")
+    return {
+        "entry": result.get("schedule_entry") or {},
+        "message": result.get("output") or "Routine created.",
+        "status": str(result.get("status") or "completed"),
+    }
+
+
+@app.post("/assistant/automations/cancel", response_model=AutomationMutationResponse)
+def cancel_assistant_automation(request: AutomationCancelRequest) -> dict[str, Any]:
+    try:
+        payload = cancel_automation(request.kind, request.query)
+    except Exception as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {
+        "entry": payload.get("entry") or {},
+        "message": payload.get("message") or "Automation cancelled.",
+        "status": "completed",
+    }
+
+
+@app.get("/assistant/custom-tools", response_model=CustomToolsResponse)
+def get_assistant_custom_tools() -> dict[str, Any]:
+    return {"tools": list_custom_tools()}
+
+
+@app.post("/assistant/custom-tools", response_model=CustomToolModel)
+def create_or_update_assistant_custom_tool(request: CustomToolModel) -> dict[str, Any]:
+    try:
+        return save_custom_tool(request.model_dump())
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/assistant/custom-tools/delete", response_model=CustomToolModel)
+def remove_assistant_custom_tool(request: QueryRequest) -> dict[str, Any]:
+    try:
+        return delete_custom_tool(request.query)
+    except Exception as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.get("/assistant/self-improvements", response_model=SelfImprovementsResponse)
+def get_assistant_self_improvements(status: str = Query(default="")) -> dict[str, Any]:
+    return {"items": list_self_improvements(status=status, limit=200)}
+
+
+@app.post("/assistant/self-improvements", response_model=SelfImprovementModel)
+def create_or_update_assistant_self_improvement(request: SelfImprovementModel) -> dict[str, Any]:
+    try:
+        return save_self_improvement(request.model_dump())
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/assistant/self-improvements/delete", response_model=SelfImprovementModel)
+def remove_assistant_self_improvement(request: QueryRequest) -> dict[str, Any]:
+    try:
+        return delete_self_improvement(request.query)
+    except Exception as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/assistant/self-improvements/status", response_model=SelfImprovementModel)
+def set_assistant_self_improvement_status(request: SelfImprovementStatusRequest) -> dict[str, Any]:
+    try:
+        return update_self_improvement_status(request.query, request.status)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.get("/history", response_model=HistoryResponse)
 def list_history(
     limit: int = Query(default=100, ge=1, le=500),
@@ -735,7 +1059,7 @@ def assistant_speak(request: AssistantSpeechRequest) -> dict[str, Any]:
     if not text:
         raise HTTPException(status_code=422, detail="text must not be empty")
     try:
-        return synthesize_speech(text, request.provider, request.voice_profile)
+        return synthesize_speech(text, request.provider, request.voice_profile, request.voice_engine)
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
@@ -752,6 +1076,33 @@ def optimizer_run(request: OptimizerRunRequest) -> dict[str, Any]:
         process_ids=request.process_ids,
         registry_entry_ids=request.registry_entry_ids,
     )
+
+
+@app.post("/optimizer/deep-clean/scan")
+def optimizer_deep_clean_scan(request: DeepCleanScanRequest) -> dict[str, Any]:
+    try:
+        return scan_deep_clean(drive=request.drive, risk_mode=request.risk_mode)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/optimizer/deep-clean/run")
+def optimizer_deep_clean_run(request: DeepCleanRunRequest) -> dict[str, Any]:
+    try:
+        return run_deep_clean(scan_id=request.scan_id, candidate_ids=request.candidate_ids)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.get("/optimizer/deep-clean/memory")
+def optimizer_deep_clean_memory() -> dict[str, Any]:
+    return deep_clean_memory()
 
 
 @app.get("/dashboard", response_model=DashboardResponse)
@@ -816,6 +1167,16 @@ def system_info_runtime() -> dict[str, Any]:
     return {"items": _enrich_runtime_items(probe_runtime_versions())}
 
 
+@app.get("/system-info/repair-signals")
+def system_info_repair_signals() -> dict[str, Any]:
+    return collect_repair_intelligence(hours=48, limit=6)
+
+
+@app.get("/system-info/driver-health")
+def system_info_driver_health() -> dict[str, Any]:
+    return resolve_driver_health(limit=8)
+
+
 @app.get("/system-info/runtime-options/{runtime_key}")
 def system_info_runtime_options(
     runtime_key: str,
@@ -844,6 +1205,26 @@ def fix_plan(request: FixPlanRequest) -> dict[str, Any]:
     analysis = resolve_fix_context(request.analysis_id, request.error_message, request.language, request.severity)
     issue_signature, steps, _ = build_fix_steps(analysis)
     return {"analysis_id": analysis.get("id"), "issue_signature": issue_signature, "steps": steps}
+
+
+@app.post("/troubleshooting/repair-intelligence")
+def troubleshooting_repair_intelligence(request: RepairIntelligenceRequest) -> dict[str, Any]:
+    return collect_repair_intelligence(
+        issue_text=request.issue_text,
+        issue_explanation=request.issue_explanation,
+        exe_path=request.exe_path,
+        hours=request.hours,
+        limit=request.limit,
+    )
+
+
+@app.post("/troubleshooting/dependency-doctor")
+def troubleshooting_dependency_doctor(request: DependencyDoctorRequest) -> dict[str, Any]:
+    return diagnose_dependencies(
+        issue_text=request.issue_text,
+        issue_explanation=request.issue_explanation,
+        exe_path=request.exe_path,
+    )
 
 
 @app.post("/apply-fix", response_model=ApplyFixResponse)
@@ -983,6 +1364,58 @@ def guided_fix_open_remote_browser(request: RemoteBrowserLaunchRequest) -> dict[
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/guided-fix/snapshot")
+def guided_fix_snapshot(request: SnapshotRequest) -> dict[str, Any]:
+    try:
+        return create_repair_snapshot(
+            label=request.label,
+            issue_text=request.issue_text,
+            issue_explanation=request.issue_explanation,
+            exe_path=request.exe_path,
+            registry_paths=request.registry_paths,
+            extra_paths=request.extra_paths,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/guided-fix/restore-snapshot")
+def guided_fix_restore_snapshot(request: SnapshotRestoreRequest) -> dict[str, Any]:
+    try:
+        return restore_repair_snapshot(
+            snapshot_id=request.snapshot_id,
+            snapshot_path=request.snapshot_path,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/guided-fix/verify")
+def guided_fix_verify(request: VerificationRequest) -> dict[str, Any]:
+    try:
+        return verify_repair_outcome(
+            exe_path=request.exe_path,
+            issue_text=request.issue_text,
+            issue_explanation=request.issue_explanation,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 

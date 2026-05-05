@@ -6,6 +6,7 @@
     "tauri": "tauri",
     "dev": "tauri dev",
     "build": "tauri build",
+    "approve-release": "powershell -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts/approve-release.ps1 -Launch",
     "frontend": "cd frontend && npm run dev",
     "backend": "cd backend && python -m uvicorn main:app --host 127.0.0.1 --port 8000 --reload",
     "stack": "node scripts/dev.mjs"

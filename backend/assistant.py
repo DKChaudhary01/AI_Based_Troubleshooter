@@ -3,6 +3,7 @@
 import base64
 import difflib
 import hashlib
+import html
 import io
 import json
 import os
@@ -11,7 +12,9 @@ import subprocess
 import tempfile
 import time
 import urllib.parse
+import urllib.request
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 from actions import (
@@ -30,7 +33,7 @@ from assistant_store import response_feedback_context, seed_action, top_actions
 from custom_tools import get_custom_tool
 from issue_profiles import ISSUE_PROFILES, detect_issue_signature, get_issue_profile
 from rules import analyze_error_text
-from runtime_paths import config_search_dirs
+from runtime_paths import config_search_dirs, runtime_data_dir
 from self_improvement import list_self_improvements, save_self_improvement
 from system_probe import build_system_info
 
@@ -48,14 +51,26 @@ try:
 except Exception:
     OpenAI = None
 
+
+def _env_float(name: str, default: float) -> float:
+    raw = str(os.getenv(name, "")).strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
 GEMINI_MODEL = os.getenv("CTRL_YOU_GEMINI_MODEL", "gemini-2.5-flash")
 OPENAI_MODEL = os.getenv("CTRL_YOU_OPENAI_MODEL", "gpt-4o-mini")
 OPENAI_TRANSCRIBE_MODEL = os.getenv("CTRL_YOU_OPENAI_TRANSCRIBE_MODEL", "gpt-4o-mini-transcribe")
+OPENAI_TRANSCRIBE_LANGUAGE = os.getenv("CTRL_YOU_OPENAI_TRANSCRIBE_LANGUAGE", "en").strip() or "en"
 OPENAI_TTS_MODEL = os.getenv("CTRL_YOU_OPENAI_TTS_MODEL", "gpt-4o-mini-tts")
 OPENAI_TTS_VOICE = os.getenv("CTRL_YOU_OPENAI_TTS_VOICE", "alloy")
 OPENAI_TTS_VOICE_BY_PROFILE = {
     "neutral": OPENAI_TTS_VOICE,
     "polished_assistant": OPENAI_TTS_VOICE,
+    "sol_inspired": "marin",
     "japanese_bright": "shimmer",
     "tokyo_student": "shimmer",
     "anime_companion": "nova",
@@ -74,14 +89,45 @@ OPENAI_TTS_VOICE_BY_PROFILE = {
     "fantasy_guardian": "sage",
     "mecha_pilot": "coral",
 }
+OPENAI_TTS_INSTRUCTIONS_BY_PROFILE = {
+    "sol_inspired": "Speak in a savvy, relaxed, warm, and natural tone. Sound composed, unhurried, and quietly confident.",
+}
+SUPPORTED_TTS_ENGINES = {
+    "auto",
+    "openai",
+    "aivis",
+    "chatterbox",
+    "xtts",
+    "melo",
+    "orca",
+    "azure_container",
+    "browser",
+}
+DEFAULT_TTS_ENGINE = os.getenv("CTRL_YOU_TTS_ENGINE_DEFAULT", "auto")
+AIVIS_BASE_URL = os.getenv("CTRL_YOU_AIVIS_BASE_URL", "http://127.0.0.1:10101").rstrip("/")
+AIVIS_TIMEOUT_SECONDS = _env_float("CTRL_YOU_AIVIS_TIMEOUT_SECONDS", 6.5)
+EXTERNAL_TTS_TIMEOUT_SECONDS = _env_float("CTRL_YOU_EXTERNAL_TTS_TIMEOUT_SECONDS", 8.0)
+TTS_ENGINE_LABELS = {
+    "auto": "Auto voice routing",
+    "openai": "OpenAI TTS",
+    "aivis": "AivisSpeech",
+    "chatterbox": "Chatterbox Multilingual",
+    "xtts": "XTTS-v2",
+    "melo": "MeloTTS",
+    "orca": "Picovoice Orca",
+    "azure_container": "Azure speech container",
+    "browser": "Windows/browser voice",
+}
 CONFIG_NAMES = ("config.local.json", "config.json")
 SYSTEM_SNAPSHOT_TTL_SECONDS = 8.0
 AUTO_RUN_KINDS = {"local", "cmd", "uri", "url", "powershell", "media"}
 AUTO_RUN_RISKS = {"none", "low"}
-SUPPORTED_PROVIDER_PREFERENCES = {"auto", "openai", "gemini", "local"}
-REMOTE_PROVIDER_ORDER = ("openai", "gemini")
+SUPPORTED_PROVIDER_PREFERENCES = {"auto", "openai", "gemini", "local", "online_db"}
+REMOTE_PROVIDER_ORDER = ("gemini", "openai")
+ONLINE_DB_TIMEOUT_SECONDS = 5.0
 RUNTIME_ERROR_TTL_SECONDS = 300.0
 PROVIDER_VALIDATION_TTL_SECONDS = 300.0
+VOICE_ENGINE_VALIDATION_TTL_SECONDS = 20.0
 _SYSTEM_SNAPSHOT_CACHE: dict[str, Any] | None = None
 _SYSTEM_SNAPSHOT_CACHE_AT = 0.0
 _RUNTIME_ERRORS: dict[str, dict[str, Any]] = {
@@ -91,6 +137,9 @@ _RUNTIME_ERRORS: dict[str, dict[str, Any]] = {
 _PROVIDER_VALIDATION: dict[str, dict[str, Any]] = {
     "openai": {"available": None, "message": "", "at": 0.0},
     "gemini": {"available": None, "message": "", "at": 0.0},
+}
+_VOICE_ENGINE_VALIDATION: dict[str, dict[str, Any]] = {
+    "aivis": {"available": None, "message": "", "at": 0.0},
 }
 
 WINDOWS_OCR_SCRIPT = r"""
@@ -256,6 +305,10 @@ DEFINITION_LEAD_PATTERN = re.compile(
 )
 QUESTION_PATTERN = re.compile(
     r"^\s*(?:what|why|how|when|where|who|can|could|would|should|is|are|do|does|did|explain|define)\b|\?\s*$",
+    re.IGNORECASE,
+)
+SEARCH_LEAD_PATTERN = re.compile(
+    r"^\s*(?:please\s+)?(?:search(?:\s+for)?|look\s+up|lookup|find|tell\s+me|show\s+me|list|give\s+me(?:\s+(?:info|information))?(?:\s+(?:on|about))?)\s+(?P<topic>.+?)\s*$",
     re.IGNORECASE,
 )
 ASSISTANT_ARCHITECTURE_PATTERN = re.compile(
@@ -484,6 +537,124 @@ def _load_local_config_value(key_name: str) -> tuple[str, str]:
     return "", ""
 
 
+def _provider_config_path() -> Path:
+    return runtime_data_dir() / "config.local.json"
+
+
+def _load_provider_config() -> dict[str, Any]:
+    path = _provider_config_path()
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_provider_config(data: dict[str, Any]) -> Path:
+    path = _provider_config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    return path
+
+
+def _mask_secret(value: str) -> str:
+    secret = str(value or "").strip()
+    if not secret:
+        return ""
+    if len(secret) <= 10:
+        return f"{secret[:2]}...{secret[-2:]}"
+    return f"{secret[:6]}...{secret[-4:]}"
+
+
+def provider_key_settings() -> dict[str, Any]:
+    config = _load_provider_config()
+    items: dict[str, dict[str, Any]] = {}
+    for provider, key_name in {"openai": "OPENAI_API_KEY", "gemini": "GEMINI_API_KEY"}.items():
+        configured_key, source = _resolve_api_key(key_name)
+        local_key = str(config.get(key_name, "")).strip()
+        items[provider] = {
+            "provider": provider,
+            "key_name": key_name,
+            "configured": bool(configured_key),
+            "local_configured": bool(local_key),
+            "source": source,
+            "masked": _mask_secret(configured_key),
+        }
+    return {
+        "config_path": str(_provider_config_path()),
+        "providers": items,
+        "restart_recommended": False,
+    }
+
+
+def _validate_provider_key(provider: str, api_key: str) -> dict[str, Any]:
+    normalized = str(provider or "").strip().lower()
+    key = str(api_key or "").strip()
+    if normalized == "openai":
+        if OpenAI is None:
+            return {"available": False, "message": "openai is not installed.", "model": OPENAI_MODEL}
+        try:
+            OpenAI(api_key=key).models.retrieve(OPENAI_MODEL)
+        except Exception as exc:
+            return {"available": False, "message": _friendly_provider_error("openai", exc), "model": OPENAI_MODEL}
+        return {"available": True, "message": "OpenAI key validated and ready.", "model": OPENAI_MODEL}
+
+    if normalized == "gemini":
+        if genai is None:
+            return {"available": False, "message": "google-genai is not installed.", "model": GEMINI_MODEL}
+        try:
+            genai.Client(api_key=key).models.get(model=GEMINI_MODEL)
+        except Exception as exc:
+            return {"available": False, "message": _friendly_provider_error("gemini", exc), "model": GEMINI_MODEL}
+        return {"available": True, "message": "Gemini key validated and ready.", "model": GEMINI_MODEL}
+
+    return {"available": False, "message": "Unsupported provider.", "model": ""}
+
+
+def save_provider_key(provider: str, api_key: str, clear: bool = False) -> dict[str, Any]:
+    normalized = str(provider or "").strip().lower()
+    key_names = {"openai": "OPENAI_API_KEY", "gemini": "GEMINI_API_KEY"}
+    if normalized not in key_names:
+        raise ValueError("Supported providers are openai and gemini.")
+
+    key_name = key_names[normalized]
+    config = _load_provider_config()
+    if clear:
+        config.pop(key_name, None)
+    else:
+        cleaned = str(api_key or "").strip()
+        if not cleaned:
+            raise ValueError("API key cannot be empty.")
+        validation = _validate_provider_key(normalized, cleaned)
+        if not validation.get("available"):
+            raise ValueError(str(validation.get("message") or f"{normalized.title()} API key is not valid."))
+        config[key_name] = cleaned
+
+    path = _write_provider_config(config)
+    _clear_runtime_error(normalized)
+    bucket = _PROVIDER_VALIDATION.setdefault(normalized, {"available": None, "message": "", "at": 0.0})
+    bucket["available"] = None
+    bucket["message"] = ""
+    bucket["at"] = 0.0
+    status = _provider_status(normalized)
+    return {
+        "provider": normalized,
+        "key_name": key_name,
+        "config_path": str(path),
+        "configured": not clear,
+        "masked": _mask_secret(config.get(key_name, "")),
+        "status": status,
+        "restart_recommended": True,
+        "message": (
+            f"{normalized.title()} API key integrated successfully."
+            if status.get("available")
+            else f"{normalized.title()} API key saved, but provider is not ready yet."
+        ),
+    }
+
+
 def _resolve_api_key(key_name: str) -> tuple[str, str]:
     config_key, config_source = _load_local_config_value(key_name)
     if config_key:
@@ -540,6 +711,26 @@ def _recent_provider_validation(provider: str) -> tuple[bool, str] | None:
     return bool(available), message
 
 
+def _remember_voice_engine_validation(engine: str, available: bool, message: str) -> None:
+    bucket = _VOICE_ENGINE_VALIDATION.setdefault(engine, {"available": None, "message": "", "at": 0.0})
+    bucket["available"] = available
+    bucket["message"] = message.strip()
+    bucket["at"] = time.monotonic()
+
+
+def _recent_voice_engine_validation(engine: str) -> tuple[bool, str] | None:
+    bucket = _VOICE_ENGINE_VALIDATION.get(engine)
+    if not bucket:
+        return None
+    available = bucket.get("available")
+    message = str(bucket.get("message") or "").strip()
+    if available is None or not message:
+        return None
+    if time.monotonic() - float(bucket.get("at") or 0.0) > VOICE_ENGINE_VALIDATION_TTL_SECONDS:
+        return None
+    return bool(available), message
+
+
 def _friendly_provider_error(provider: str, exc: Exception | str) -> str:
     raw = str(exc or "").strip()
     lowered = raw.lower()
@@ -551,6 +742,8 @@ def _friendly_provider_error(provider: str, exc: Exception | str) -> str:
             return "OpenAI request failed: API quota or billing is unavailable."
         if "rate limit" in lowered or "429" in lowered:
             return "OpenAI request failed: rate limit reached."
+        if "503" in lowered or "overloaded" in lowered or "temporarily unavailable" in lowered:
+            return "OpenAI is temporarily under heavy demand. Please retry in a moment."
     if provider == "gemini":
         if "api key expired" in lowered:
             return "Gemini request failed: API key expired."
@@ -558,6 +751,8 @@ def _friendly_provider_error(provider: str, exc: Exception | str) -> str:
             return "Gemini request failed: invalid API key."
         if "quota" in lowered or "429" in lowered:
             return "Gemini request failed: rate limit reached."
+        if "503" in lowered or "unavailable" in lowered or "high demand" in lowered:
+            return "Gemini is currently under high demand. Please retry in a moment."
 
     return raw or f"{provider.title()} is temporarily unavailable."
 
@@ -575,6 +770,15 @@ def _local_status(message: str = "Local assistant ready.") -> dict[str, Any]:
         "provider": "local",
         "message": message,
         "model": "local-fallback",
+    }
+
+
+def _online_db_status() -> dict[str, Any]:
+    return {
+        "available": True,
+        "provider": "online_db",
+        "message": "Online DB mode is ready. It uses free web knowledge/search before paid models.",
+        "model": "online-search",
     }
 
 
@@ -609,17 +813,11 @@ def _get_openai_client() -> tuple[Any | None, str]:
 def _provider_status(provider: str) -> dict[str, Any]:
     if provider == "local":
         return _local_status()
-
-    runtime_error = _recent_runtime_error(provider)
-    if runtime_error:
-        return {
-            "available": False,
-            "provider": provider,
-            "message": runtime_error,
-            "model": OPENAI_MODEL if provider == "openai" else GEMINI_MODEL,
-        }
+    if provider == "online_db":
+        return _online_db_status()
 
     if provider == "openai":
+        runtime_error = _recent_runtime_error("openai")
         client, message = _get_openai_client()
         cached_validation = _recent_provider_validation("openai")
         if cached_validation is not None:
@@ -628,6 +826,13 @@ def _provider_status(provider: str) -> dict[str, Any]:
                 "available": available,
                 "provider": "openai",
                 "message": cached_message,
+                "model": OPENAI_MODEL,
+            }
+        if runtime_error and client is None:
+            return {
+                "available": False,
+                "provider": "openai",
+                "message": runtime_error,
                 "model": OPENAI_MODEL,
             }
         if client is None:
@@ -660,6 +865,7 @@ def _provider_status(provider: str) -> dict[str, Any]:
             "model": OPENAI_MODEL,
         }
 
+    runtime_error = _recent_runtime_error("gemini")
     cached_validation = _recent_provider_validation("gemini")
     if cached_validation is not None:
         available, cached_message = cached_validation
@@ -671,6 +877,13 @@ def _provider_status(provider: str) -> dict[str, Any]:
         }
 
     client, message = _get_gemini_client()
+    if runtime_error and client is None:
+        return {
+            "available": False,
+            "provider": provider,
+            "message": runtime_error,
+            "model": GEMINI_MODEL,
+        }
     if client is None:
         return {
             "available": False,
@@ -705,32 +918,649 @@ def _provider_status(provider: str) -> dict[str, Any]:
 def _resolve_provider(preference: str | None) -> tuple[str, dict[str, Any], dict[str, dict[str, Any]]]:
     normalized = _normalize_provider_preference(preference)
     statuses = {
+        "online_db": _provider_status("online_db"),
         "openai": _provider_status("openai"),
         "gemini": _provider_status("gemini"),
         "local": _provider_status("local"),
     }
 
-    if normalized in {"openai", "gemini", "local"}:
+    if normalized in {"openai", "gemini", "local", "online_db"}:
         selected = normalized
     else:
-        selected = "local"
-        for candidate in REMOTE_PROVIDER_ORDER:
-            if statuses[candidate]["available"]:
-                selected = candidate
-                break
+        if statuses["online_db"]["available"]:
+            selected = "online_db"
+        else:
+            selected = "local"
+            for candidate in REMOTE_PROVIDER_ORDER:
+                if statuses[candidate]["available"]:
+                    selected = candidate
+                    break
 
     selected_status = statuses[selected]
-    if not selected_status["available"]:
+    if normalized == "auto" and not selected_status["available"]:
         selected = "local"
         selected_status = statuses["local"]
 
     return selected, selected_status, statuses
 
 
+def _normalize_tts_engine(value: str | None) -> str:
+    candidate = str(value or DEFAULT_TTS_ENGINE or "auto").strip().lower()
+    if candidate in SUPPORTED_TTS_ENGINES:
+        return candidate
+    return "auto"
+
+
+def _ordered_unique(values: list[str]) -> list[str]:
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for value in values:
+        if not value or value in seen:
+            continue
+        ordered.append(value)
+        seen.add(value)
+    return ordered
+
+
+def _voice_language_hint(voice_profile: str) -> str:
+    normalized = str(voice_profile or "neutral").strip().lower()
+    if normalized in {"japanese_bright", "tokyo_student", "anime_companion"}:
+        return "ja-JP"
+    if normalized == "british_lady":
+        return "en-GB"
+    return "en-US"
+
+
+def _tts_profile_engine_order(voice_profile: str) -> list[str]:
+    normalized = str(voice_profile or "neutral").strip().lower()
+    if normalized in {"japanese_bright", "tokyo_student", "anime_companion"}:
+        return ["aivis", "xtts", "chatterbox", "openai"]
+    if normalized in {"cozy_streamer", "soft_english", "warm_storyteller", "cinematic_heroine"}:
+        return ["chatterbox", "xtts", "openai"]
+    if normalized in {"space_captain", "calm_mentor", "radio_host", "deep_presenter", "noir_detective", "fantasy_guardian"}:
+        return ["orca", "xtts", "openai"]
+    if normalized in {"friendly_student", "crisp_operator", "polished_assistant", "neutral", "british_lady", "mecha_pilot"}:
+        return ["xtts", "melo", "openai"]
+    return ["xtts", "openai"]
+
+
+def _resolve_tts_engine_chain(
+    voice_engine: str,
+    voice_profile: str,
+    provider_statuses: dict[str, dict[str, Any]] | None = None,
+) -> list[str]:
+    normalized = _normalize_tts_engine(voice_engine)
+    if normalized == "browser":
+        return []
+    if normalized != "auto":
+        return [normalized]
+
+    engine_statuses = _all_voice_engine_statuses(provider_statuses)
+    default_engine = _normalize_tts_engine(DEFAULT_TTS_ENGINE)
+    chain: list[str] = []
+    if default_engine not in {"auto", "browser"} and engine_statuses.get(default_engine, {}).get("available"):
+        chain.append(default_engine)
+    for candidate in _tts_profile_engine_order(voice_profile):
+        if engine_statuses.get(candidate, {}).get("available"):
+            chain.append(candidate)
+    if engine_statuses.get("openai", {}).get("available"):
+        chain.append("openai")
+    return _ordered_unique(chain)
+
+
+def _audio_data_url(audio_bytes: bytes, mime_type: str = "audio/mpeg") -> str:
+    encoded_audio = base64.b64encode(audio_bytes).decode("ascii")
+    return f"data:{mime_type};base64,{encoded_audio}"
+
+
+def _guess_audio_mime_type(path: str) -> str:
+    suffix = Path(path).suffix.lower()
+    if suffix == ".wav":
+        return "audio/wav"
+    if suffix == ".ogg":
+        return "audio/ogg"
+    if suffix in {".m4a", ".mp4"}:
+        return "audio/mp4"
+    return "audio/mpeg"
+
+
+def _coerce_text_to_int(value: Any) -> int | None:
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    candidate = str(value or "").strip()
+    if candidate and candidate.lstrip("-").isdigit():
+        return int(candidate)
+    return None
+
+
+def _extract_first_style_id(payload: Any) -> int | None:
+    if isinstance(payload, list):
+        for item in payload:
+            candidate = _extract_first_style_id(item)
+            if candidate is not None:
+                return candidate
+        return None
+
+    if isinstance(payload, dict):
+        for key in ("styles", "speaker_styles", "speakers", "style_infos"):
+            if key in payload:
+                candidate = _extract_first_style_id(payload.get(key))
+                if candidate is not None:
+                    return candidate
+        for key in ("style_id", "speaker_id", "id"):
+            candidate = _coerce_text_to_int(payload.get(key))
+            if candidate is not None:
+                return candidate
+
+    return None
+
+
+def _request_url_bytes(
+    url: str,
+    *,
+    method: str = "GET",
+    data: bytes | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: float = EXTERNAL_TTS_TIMEOUT_SECONDS,
+) -> tuple[bytes, str]:
+    request = urllib.request.Request(
+        url,
+        data=data,
+        headers=headers or {},
+        method=method,
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        content_type = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+        return response.read(), content_type
+
+
+def _request_json(
+    url: str,
+    *,
+    method: str = "GET",
+    payload: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: float = EXTERNAL_TTS_TIMEOUT_SECONDS,
+) -> Any:
+    request_headers = {"Accept": "application/json", **(headers or {})}
+    body = b"" if method.upper() in {"POST", "PUT", "PATCH"} else None
+    if payload is not None:
+        request_headers["Content-Type"] = "application/json"
+        body = json.dumps(payload).encode("utf-8")
+    raw, _content_type = _request_url_bytes(
+        url,
+        method=method,
+        data=body,
+        headers=request_headers,
+        timeout=timeout,
+    )
+    return json.loads(raw.decode("utf-8"))
+
+
+def _generic_tts_env_prefix(engine: str) -> str:
+    return engine.upper().replace("-", "_")
+
+
+def _generic_tts_label(engine: str) -> str:
+    return TTS_ENGINE_LABELS.get(engine, engine.replace("_", " ").title())
+
+
+def _generic_tts_configuration_source(engine: str) -> str:
+    prefix = _generic_tts_env_prefix(engine)
+    if str(os.getenv(f"CTRL_YOU_{prefix}_TTS_CMD", "")).strip():
+        return "command"
+    if str(os.getenv(f"CTRL_YOU_{prefix}_TTS_URL", "")).strip():
+        return "endpoint"
+    if str(os.getenv(f"CTRL_YOU_{prefix}_BASE_URL", "")).strip():
+        return "base_url"
+    return ""
+
+
+def _generic_tts_is_configured(engine: str) -> bool:
+    return bool(_generic_tts_configuration_source(engine))
+
+
+def _configured_generic_tts_endpoint(engine: str) -> str:
+    prefix = _generic_tts_env_prefix(engine)
+    explicit = str(os.getenv(f"CTRL_YOU_{prefix}_TTS_URL", "")).strip()
+    if explicit:
+        return explicit
+    base_url = str(os.getenv(f"CTRL_YOU_{prefix}_BASE_URL", "")).strip().rstrip("/")
+    if not base_url:
+        return ""
+    if engine == "azure_container":
+        return f"{base_url}/cognitiveservices/v1"
+    return f"{base_url}/synthesize"
+
+
+def _tts_command_template(engine: str) -> str:
+    prefix = _generic_tts_env_prefix(engine)
+    return str(os.getenv(f"CTRL_YOU_{prefix}_TTS_CMD", "")).strip()
+
+
+def _configured_generic_tts_message(engine: str) -> str:
+    prefix = _generic_tts_env_prefix(engine)
+    label = _generic_tts_label(engine)
+    return (
+        f"{label} is not configured yet. Set CTRL_YOU_{prefix}_TTS_CMD, "
+        f"CTRL_YOU_{prefix}_TTS_URL, or CTRL_YOU_{prefix}_BASE_URL, "
+        "or switch the voice engine back to Auto or OpenAI."
+    )
+
+
+def _aivis_status() -> dict[str, Any]:
+    cached = _recent_voice_engine_validation("aivis")
+    if cached is not None:
+        available, message = cached
+        return {
+            "engine": "aivis",
+            "available": available,
+            "configured": True,
+            "message": message,
+            "label": TTS_ENGINE_LABELS["aivis"],
+        }
+
+    try:
+        payload = _request_json(f"{AIVIS_BASE_URL}/speakers", timeout=min(AIVIS_TIMEOUT_SECONDS, 2.2))
+        available = isinstance(payload, list) and len(payload) > 0 or isinstance(payload, dict)
+    except Exception:
+        available = False
+
+    message = (
+        f"AivisSpeech is reachable at {AIVIS_BASE_URL}."
+        if available
+        else f"AivisSpeech is not reachable at {AIVIS_BASE_URL}. Start the local engine to use it."
+    )
+    _remember_voice_engine_validation("aivis", available, message)
+    return {
+        "engine": "aivis",
+        "available": available,
+        "configured": True,
+        "message": message,
+        "label": TTS_ENGINE_LABELS["aivis"],
+    }
+
+
+def _voice_engine_status(engine: str, provider_statuses: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
+    normalized = _normalize_tts_engine(engine)
+    label = TTS_ENGINE_LABELS.get(normalized, normalized.replace("_", " ").title())
+
+    if normalized == "browser":
+        return {
+            "engine": "browser",
+            "available": True,
+            "configured": True,
+            "message": "Windows or browser speech is handled directly in the desktop app.",
+            "label": label,
+        }
+
+    if normalized == "auto":
+        statuses = _all_voice_engine_statuses(provider_statuses, include_auto=False)
+        usable = [item["label"] for key, item in statuses.items() if key not in {"auto", "browser"} and item.get("available")]
+        if usable:
+            message = f"Auto voice routing will use the first available engine: {', '.join(usable[:3])}."
+        else:
+            message = "Auto voice routing will fall back to browser speech if no configured backend voice engine is available."
+        return {
+            "engine": "auto",
+            "available": True,
+            "configured": True,
+            "message": message,
+            "label": label,
+        }
+
+    if normalized == "openai":
+        statuses = provider_statuses or {"openai": _provider_status("openai")}
+        openai_status = statuses.get("openai") or _provider_status("openai")
+        return {
+            "engine": "openai",
+            "available": bool(openai_status.get("available")),
+            "configured": bool(openai_status.get("available")),
+            "message": str(openai_status.get("message") or "OpenAI voice status unavailable."),
+            "label": label,
+        }
+
+    if normalized == "aivis":
+        return _aivis_status()
+
+    if normalized in {"chatterbox", "xtts", "melo", "orca", "azure_container"}:
+        configured = _generic_tts_is_configured(normalized)
+        source = _generic_tts_configuration_source(normalized)
+        message = (
+            f"{label} is configured via {source.replace('_', ' ')}."
+            if configured
+            else _configured_generic_tts_message(normalized)
+        )
+        return {
+            "engine": normalized,
+            "available": configured,
+            "configured": configured,
+            "message": message,
+            "label": label,
+        }
+
+    return {
+        "engine": normalized,
+        "available": False,
+        "configured": False,
+        "message": f"{label} is not supported in this build.",
+        "label": label,
+    }
+
+
+def _all_voice_engine_statuses(
+    provider_statuses: dict[str, dict[str, Any]] | None = None,
+    *,
+    include_auto: bool = True,
+) -> dict[str, dict[str, Any]]:
+    statuses: dict[str, dict[str, Any]] = {}
+    engines = ["aivis", "chatterbox", "xtts", "melo", "orca", "azure_container", "openai", "browser"]
+    if include_auto:
+        engines.insert(0, "auto")
+    for engine in engines:
+        statuses[engine] = _voice_engine_status(engine, provider_statuses)
+    return statuses
+
+
+def _run_configured_tts_command(engine: str, text: str, voice_profile: str) -> dict[str, str]:
+    template = _tts_command_template(engine)
+    if not template:
+        raise RuntimeError(_configured_generic_tts_message(engine))
+
+    label = _generic_tts_label(engine)
+    voice = str(os.getenv(f"CTRL_YOU_{_generic_tts_env_prefix(engine)}_VOICE", "")).strip()
+    speaker = str(os.getenv(f"CTRL_YOU_{_generic_tts_env_prefix(engine)}_SPEAKER", "")).strip()
+    with tempfile.TemporaryDirectory(prefix=f"ctrl-you-{engine}-") as temp_dir:
+        output_path = os.path.join(temp_dir, f"{engine}.wav")
+        command = template.format(
+            text=text.replace('"', '\\"'),
+            text_base64=base64.b64encode(text.encode("utf-8")).decode("ascii"),
+            output=output_path,
+            voice_profile=voice_profile,
+            voice=voice,
+            speaker=speaker,
+            language=_voice_language_hint(voice_profile),
+        )
+        try:
+            completed = subprocess.run(
+                command,
+                shell=True,
+                capture_output=True,
+                text=True,
+                timeout=EXTERNAL_TTS_TIMEOUT_SECONDS,
+                check=True,
+            )
+        except subprocess.CalledProcessError as exc:
+            output = (exc.stderr or exc.stdout or "").strip()
+            raise RuntimeError(output or f"{label} command failed.") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"{label} command timed out.") from exc
+
+        if not os.path.exists(output_path):
+            command_output = (completed.stdout or completed.stderr or "").strip()
+            raise RuntimeError(command_output or f"{label} did not create an audio file.")
+
+        audio_bytes = Path(output_path).read_bytes()
+        if not audio_bytes:
+            raise RuntimeError(f"{label} created an empty audio file.")
+
+        return {
+            "provider": "local",
+            "engine": engine,
+            "model": f"{label} command",
+            "audio_data": _audio_data_url(audio_bytes, _guess_audio_mime_type(output_path)),
+            "message": f"{label} generated the voice reply locally.",
+        }
+
+
+def _extract_audio_data_from_payload(payload: Any, default_mime_type: str = "audio/mpeg") -> tuple[str, str]:
+    if not isinstance(payload, dict):
+        raise RuntimeError("The voice engine returned an unexpected response payload.")
+
+    direct_audio = str(payload.get("audio_data") or "").strip()
+    if direct_audio.startswith("data:audio/"):
+        return direct_audio, str(payload.get("model") or "").strip()
+
+    base64_audio = (
+        str(payload.get("audio_base64") or "").strip()
+        or str(payload.get("audio") or "").strip()
+        or str(payload.get("wav_base64") or "").strip()
+        or str(payload.get("mp3_base64") or "").strip()
+    )
+    if not base64_audio:
+        raise RuntimeError("The voice engine returned no audio data.")
+
+    try:
+        audio_bytes = base64.b64decode(base64_audio)
+    except Exception as exc:
+        raise RuntimeError("The voice engine returned invalid base64 audio.") from exc
+
+    mime_type = str(payload.get("mime_type") or default_mime_type).strip() or default_mime_type
+    return _audio_data_url(audio_bytes, mime_type), str(payload.get("model") or "").strip()
+
+
+def _synthesize_generic_http_engine(engine: str, text: str, voice_profile: str) -> dict[str, str]:
+    command_template = _tts_command_template(engine)
+    if command_template:
+        return _run_configured_tts_command(engine, text, voice_profile)
+
+    endpoint = _configured_generic_tts_endpoint(engine)
+    if not endpoint:
+        raise RuntimeError(_configured_generic_tts_message(engine))
+
+    prefix = _generic_tts_env_prefix(engine)
+    payload = {
+        "text": text,
+        "voice_profile": voice_profile,
+        "profile": voice_profile,
+        "language": _voice_language_hint(voice_profile),
+        "voice": str(os.getenv(f"CTRL_YOU_{prefix}_VOICE", "")).strip(),
+        "speaker": str(os.getenv(f"CTRL_YOU_{prefix}_SPEAKER", "")).strip(),
+        "format": str(os.getenv(f"CTRL_YOU_{prefix}_FORMAT", "mp3")).strip() or "mp3",
+    }
+    payload = {key: value for key, value in payload.items() if value not in {"", None}}
+    label = _generic_tts_label(engine)
+
+    try:
+        if engine == "azure_container":
+            voice_name = str(os.getenv("CTRL_YOU_AZURE_CONTAINER_VOICE", "en-US-JennyNeural")).strip() or "en-US-JennyNeural"
+            ssml = (
+                "<speak version=\"1.0\" xml:lang=\"en-US\">"
+                f"<voice name=\"{voice_name}\">{html.escape(text)}</voice>"
+                "</speak>"
+            )
+            audio_bytes, content_type = _request_url_bytes(
+                endpoint,
+                method="POST",
+                data=ssml.encode("utf-8"),
+                headers={
+                    "Content-Type": "application/ssml+xml",
+                    "X-Microsoft-OutputFormat": "audio-16khz-64kbitrate-mono-mp3",
+                    "User-Agent": "CTRL+YOU",
+                    "Accept": "audio/mpeg",
+                },
+                timeout=EXTERNAL_TTS_TIMEOUT_SECONDS,
+            )
+            return {
+                "provider": "local",
+                "engine": engine,
+                "model": label,
+                "audio_data": _audio_data_url(audio_bytes, content_type or "audio/mpeg"),
+                "message": f"{label} generated the voice reply.",
+            }
+
+        raw, content_type = _request_url_bytes(
+            endpoint,
+            method="POST",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Accept": "application/json, audio/*",
+                "Content-Type": "application/json",
+            },
+            timeout=EXTERNAL_TTS_TIMEOUT_SECONDS,
+        )
+    except Exception as exc:
+        raise RuntimeError(f"{label} could not be reached.") from exc
+
+    if content_type.startswith("audio/"):
+        return {
+            "provider": "local",
+            "engine": engine,
+            "model": label,
+            "audio_data": _audio_data_url(raw, content_type),
+            "message": f"{label} generated the voice reply.",
+        }
+
+    try:
+        payload_data = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        raise RuntimeError(f"{label} returned an unsupported response.") from exc
+
+    audio_data, model = _extract_audio_data_from_payload(payload_data)
+    return {
+        "provider": "local",
+        "engine": engine,
+        "model": model or label,
+        "audio_data": audio_data,
+        "message": f"{label} generated the voice reply.",
+    }
+
+
+def _resolve_aivis_speaker_id() -> int:
+    configured = (
+        str(os.getenv("CTRL_YOU_AIVIS_SPEAKER", "")).strip()
+        or str(os.getenv("CTRL_YOU_AIVIS_STYLE_ID", "")).strip()
+    )
+    configured_id = _coerce_text_to_int(configured)
+    if configured_id is not None:
+        return configured_id
+
+    try:
+        payload = _request_json(f"{AIVIS_BASE_URL}/speakers", timeout=AIVIS_TIMEOUT_SECONDS)
+    except Exception:
+        return 1
+
+    return _extract_first_style_id(payload) or 1
+
+
+def _synthesize_aivis_speech(text: str, voice_profile: str) -> dict[str, str]:
+    speaker_id = _resolve_aivis_speaker_id()
+    query_url = f"{AIVIS_BASE_URL}/audio_query?text={urllib.parse.quote(text)}&speaker={speaker_id}"
+    synthesis_url = f"{AIVIS_BASE_URL}/synthesis?speaker={speaker_id}"
+
+    try:
+        query_payload = _request_json(
+            query_url,
+            method="POST",
+            headers={"Accept": "application/json"},
+            timeout=AIVIS_TIMEOUT_SECONDS,
+        )
+        if isinstance(query_payload, dict):
+            if voice_profile in {"japanese_bright", "tokyo_student", "anime_companion"}:
+                query_payload["speedScale"] = max(0.95, float(query_payload.get("speedScale", 1.0)))
+                query_payload["pitchScale"] = float(query_payload.get("pitchScale", 0.0)) + 0.03
+            audio_bytes, content_type = _request_url_bytes(
+                synthesis_url,
+                method="POST",
+                data=json.dumps(query_payload).encode("utf-8"),
+                headers={
+                    "Accept": "audio/wav",
+                    "Content-Type": "application/json",
+                },
+                timeout=AIVIS_TIMEOUT_SECONDS,
+            )
+    except Exception as exc:
+        raise RuntimeError(
+            "AivisSpeech is not reachable right now. Start the local AivisSpeech engine or switch the voice engine back to Auto or OpenAI."
+        ) from exc
+
+    return {
+        "provider": "local",
+        "engine": "aivis",
+        "model": "AivisSpeech",
+        "audio_data": _audio_data_url(audio_bytes, content_type or "audio/wav"),
+        "message": "AivisSpeech generated the voice reply locally.",
+    }
+
+
+def _synthesize_openai_speech(text: str, voice_profile: str) -> dict[str, str]:
+    client, message = _get_openai_client()
+    if client is None:
+        raise RuntimeError(message or "OpenAI voice generation is not available.")
+
+    preferred_voice = OPENAI_TTS_VOICE_BY_PROFILE.get(voice_profile, OPENAI_TTS_VOICE)
+    preferred_instructions = OPENAI_TTS_INSTRUCTIONS_BY_PROFILE.get(voice_profile, "")
+    voices_to_try: list[str] = [preferred_voice]
+    if preferred_voice != OPENAI_TTS_VOICE:
+        voices_to_try.append(OPENAI_TTS_VOICE)
+
+    audio_bytes = b""
+    for voice_name in voices_to_try:
+        request_payload: dict[str, Any] = {
+            "model": OPENAI_TTS_MODEL,
+            "voice": voice_name,
+            "input": text,
+            "response_format": "mp3",
+        }
+        if preferred_instructions:
+            request_payload["instructions"] = preferred_instructions
+        try:
+            response = client.audio.speech.create(**request_payload)
+            audio_bytes = response.read()
+            break
+        except TypeError:
+            if "instructions" not in request_payload:
+                if voice_name == voices_to_try[-1]:
+                    friendly_error = _friendly_provider_error("openai", "OpenAI voice generation request failed.")
+                    _remember_runtime_error("openai", friendly_error)
+                    raise RuntimeError(friendly_error)
+                continue
+            request_payload.pop("instructions", None)
+            try:
+                response = client.audio.speech.create(**request_payload)
+                audio_bytes = response.read()
+                break
+            except Exception as exc:
+                if voice_name == voices_to_try[-1]:
+                    friendly_error = _friendly_provider_error("openai", exc)
+                    _remember_runtime_error("openai", friendly_error)
+                    raise RuntimeError(friendly_error) from exc
+        except Exception as exc:
+            if voice_name == voices_to_try[-1]:
+                friendly_error = _friendly_provider_error("openai", exc)
+                _remember_runtime_error("openai", friendly_error)
+                raise RuntimeError(friendly_error) from exc
+
+    if not audio_bytes:
+        raise RuntimeError("No voice audio was generated.")
+
+    _clear_runtime_error("openai")
+    return {
+        "provider": "openai",
+        "engine": "openai",
+        "model": OPENAI_TTS_MODEL,
+        "audio_data": _audio_data_url(audio_bytes, "audio/mpeg"),
+        "message": message,
+    }
+
+
+def _synthesize_with_engine(engine: str, text: str, voice_profile: str) -> dict[str, str]:
+    if engine == "openai":
+        return _synthesize_openai_speech(text, voice_profile)
+    if engine == "aivis":
+        return _synthesize_aivis_speech(text, voice_profile)
+    if engine in {"chatterbox", "xtts", "melo", "orca", "azure_container"}:
+        return _synthesize_generic_http_engine(engine, text, voice_profile)
+    raise RuntimeError(f"Unsupported voice engine: {engine}")
+
+
 def assistant_status(provider_preference: str = "auto") -> dict[str, Any]:
     normalized = _normalize_provider_preference(provider_preference)
     _selected, selected_status, statuses = _resolve_provider(provider_preference)
-    if normalized in {"openai", "gemini"}:
+    voice_engine_statuses = _all_voice_engine_statuses(statuses)
+    if normalized in {"openai", "gemini", "online_db"}:
         explicit_status = statuses[normalized]
         return {
             "available": explicit_status["available"],
@@ -739,6 +1569,7 @@ def assistant_status(provider_preference: str = "auto") -> dict[str, Any]:
             "model": explicit_status["model"],
             "preferred_provider": normalized,
             "providers": statuses,
+            "voice_engines": voice_engine_statuses,
         }
 
     if normalized == "local":
@@ -750,6 +1581,7 @@ def assistant_status(provider_preference: str = "auto") -> dict[str, Any]:
             "model": local_status["model"],
             "preferred_provider": normalized,
             "providers": statuses,
+            "voice_engines": voice_engine_statuses,
         }
 
     return {
@@ -759,6 +1591,7 @@ def assistant_status(provider_preference: str = "auto") -> dict[str, Any]:
         "model": selected_status["model"],
         "preferred_provider": normalized,
         "providers": statuses,
+        "voice_engines": voice_engine_statuses,
     }
 
 
@@ -1453,6 +2286,215 @@ def _price_query_response(message: str) -> dict[str, Any] | None:
     }
 
 
+def _web_search_action_response(query: str, *, response_text: str, provider: str = "online_db") -> dict[str, Any] | None:
+    cleaned_query = str(query or "").strip()
+    if not cleaned_query:
+        return None
+    search_url = f"https://www.google.com/search?q={urllib.parse.quote_plus(cleaned_query)}"
+    action = _scored_action(
+        "general_support",
+        "web.open_url",
+        {
+            "url": search_url,
+            "label": f"Search {cleaned_query}",
+            "summary": "Open a live web search in the default browser.",
+        },
+    )
+    if action is None:
+        return None
+    return {
+        "response": response_text,
+        "issue_signature": "general_support",
+        "actions": [action],
+        "manual_steps": [
+            "This free online-db path opens live search instead of spending paid model tokens when direct local knowledge is not enough.",
+        ],
+        "provider": provider,
+        "auto_run": False,
+    }
+
+
+def _extract_duckduckgo_answer(payload: dict[str, Any]) -> dict[str, str] | None:
+    answer = str(payload.get("Answer") or "").strip()
+    if answer:
+        return {
+            "answer": answer,
+            "source_url": str(payload.get("AnswerURL") or "").strip(),
+            "source_label": str(payload.get("Heading") or "DuckDuckGo answer").strip() or "DuckDuckGo answer",
+        }
+
+    abstract = str(payload.get("AbstractText") or "").strip()
+    if abstract:
+        return {
+            "answer": abstract,
+            "source_url": str(payload.get("AbstractURL") or "").strip(),
+            "source_label": str(payload.get("Heading") or "DuckDuckGo topic").strip() or "DuckDuckGo topic",
+        }
+
+    definition = str(payload.get("Definition") or "").strip()
+    if definition:
+        return {
+            "answer": definition,
+            "source_url": str(payload.get("DefinitionURL") or "").strip(),
+            "source_label": str(payload.get("Heading") or "DuckDuckGo definition").strip() or "DuckDuckGo definition",
+        }
+
+    related = payload.get("RelatedTopics")
+    if isinstance(related, list):
+        for item in related:
+            if not isinstance(item, dict):
+                continue
+            text = str(item.get("Text") or "").strip()
+            first_url = str(item.get("FirstURL") or "").strip()
+            if text:
+                return {
+                    "answer": text,
+                    "source_url": first_url,
+                    "source_label": str(item.get("Name") or "DuckDuckGo related topic").strip() or "DuckDuckGo related topic",
+                }
+            topics = item.get("Topics")
+            if isinstance(topics, list):
+                for nested in topics:
+                    if not isinstance(nested, dict):
+                        continue
+                    nested_text = str(nested.get("Text") or "").strip()
+                    nested_url = str(nested.get("FirstURL") or "").strip()
+                    if nested_text:
+                        return {
+                            "answer": nested_text,
+                            "source_url": nested_url,
+                            "source_label": str(item.get("Name") or "DuckDuckGo related topic").strip() or "DuckDuckGo related topic",
+                        }
+    return None
+
+
+def _online_db_answer(message: str) -> dict[str, str] | None:
+    query = str(message or "").strip()
+    if not query:
+        return None
+
+    candidates = [query]
+    stripped_query = _strip_search_lead(query)
+    if stripped_query and stripped_query.lower() != query.lower():
+        candidates.append(stripped_query)
+    definition_match = DEFINITION_LEAD_PATTERN.match(query)
+    if definition_match:
+        topic = str(definition_match.group("topic") or "").strip(" .!?")
+        if topic and topic.lower() != query.lower():
+            candidates.append(topic)
+
+    for candidate_query in candidates:
+        url = "https://api.duckduckgo.com/?" + urllib.parse.urlencode(
+            {
+                "q": candidate_query,
+                "format": "json",
+                "no_redirect": "1",
+                "no_html": "1",
+                "skip_disambig": "0",
+            }
+        )
+        request = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": "CTRL-YOU/1.0",
+                "Accept": "application/json",
+            },
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=ONLINE_DB_TIMEOUT_SECONDS) as response:
+                payload = json.loads(response.read().decode("utf-8", errors="ignore"))
+        except Exception:
+            continue
+
+        if not isinstance(payload, dict):
+            continue
+
+        answer = _extract_duckduckgo_answer(payload)
+        if answer:
+            return answer
+
+    return None
+
+
+def _strip_search_lead(text: str) -> str:
+    current = str(text or "").strip()
+    for _ in range(3):
+        match = SEARCH_LEAD_PATTERN.match(current)
+        if not match:
+            break
+        next_value = str(match.group("topic") or "").strip(" .!?")
+        if not next_value or next_value.lower() == current.lower():
+            break
+        current = next_value
+    return current
+
+
+def _looks_like_online_lookup_request(message: str) -> bool:
+    text = str(message or "").strip()
+    if not text:
+        return False
+    if QUESTION_PATTERN.search(text):
+        return True
+    return bool(SEARCH_LEAD_PATTERN.match(text))
+
+
+def _online_db_response(message: str, issue_signature: str, context: str) -> dict[str, Any] | None:
+    if issue_signature not in {"general_support", "assistant_overview"}:
+        return None
+
+    price_query = _extract_price_query(message)
+    if price_query:
+        result = _price_query_response(message)
+        if result is not None:
+            result["provider"] = "online_db"
+        return result
+
+    normalized = _normalize_chat_lookup_text(message)
+    if not normalized or not _looks_like_online_lookup_request(message):
+        return None
+
+    search_query = _strip_search_lead(message) or str(message or "").strip()
+    answer = _online_db_answer(message)
+    if answer:
+        actions: list[dict[str, Any]] = []
+        source_url = str(answer.get("source_url") or "").strip()
+        if source_url:
+            action = _scored_action(
+                "general_support",
+                "web.open_url",
+                {
+                    "url": source_url,
+                    "label": f"Open source: {answer.get('source_label') or 'online source'}",
+                    "summary": "Open the free online source used for this answer.",
+                },
+            )
+            if action is not None:
+                actions = [action]
+        return {
+            "response": str(answer.get("answer") or "").strip(),
+            "issue_signature": "general_support",
+            "actions": actions,
+            "manual_steps": [
+                "This answer came from the free online-db/search path before any paid model was considered.",
+            ],
+            "provider": "online_db",
+            "auto_run": False,
+        }
+
+    if _looks_like_follow_up(message) and str(context or "").strip():
+        return _web_search_action_response(
+            _strip_search_lead(f"{context} {message}") or f"{context} {message}",
+            response_text="I could not get a confident free online-db answer for that follow-up, but I can open a live search for it now.",
+            provider="online_db",
+        )
+
+    return _web_search_action_response(
+        search_query,
+        response_text="I could not answer that confidently from the free online-db source alone, but I can open a live web search instead of spending paid model tokens.",
+        provider="online_db",
+    )
+
+
 def _diagnostic_issue_response(message: str, issue_signature: str) -> dict[str, Any] | None:
     normalized = _normalize_chat_lookup_text(message)
     if issue_signature not in {"dll_runtime_missing", "driver_device", "windows_repair", "storage_cleanup", "configuration_path"}:
@@ -2072,13 +3114,16 @@ def _gemini_self_improvement_spec(instruction: str, existing_item: dict[str, Any
 
 def _self_improvement_spec(instruction: str, provider_preference: str, existing_item: dict[str, Any] | None = None) -> tuple[dict[str, Any], str]:
     preferred = _normalize_provider_preference(provider_preference)
-    provider, _status, statuses = _resolve_provider(preferred)
+    _provider, _status, statuses = _resolve_provider(preferred)
     candidates: list[str] = []
-    if provider in {"openai", "gemini"}:
-        candidates.append(provider)
-    for name in REMOTE_PROVIDER_ORDER:
-        if name not in candidates and statuses.get(name, {}).get("available"):
-            candidates.append(name)
+    if preferred in {"openai", "gemini"}:
+        candidates = [preferred]
+    elif preferred in {"local", "online_db"}:
+        return _local_self_improvement_spec(instruction, existing_item), "local"
+    else:
+        for name in REMOTE_PROVIDER_ORDER:
+            if statuses.get(name, {}).get("available"):
+                candidates.append(name)
 
     for name in candidates:
         payload = _openai_self_improvement_spec(instruction, existing_item) if name == "openai" else _gemini_self_improvement_spec(instruction, existing_item)
@@ -2322,13 +3367,16 @@ def _gemini_builder_tool_spec(instruction: str, existing_tool: dict[str, Any] | 
 
 def _builder_tool_spec(instruction: str, provider_preference: str, existing_tool: dict[str, Any] | None = None) -> tuple[dict[str, Any] | None, str]:
     preferred = _normalize_provider_preference(provider_preference)
-    provider, _status, statuses = _resolve_provider(preferred)
+    _provider, _status, statuses = _resolve_provider(preferred)
     candidates: list[str] = []
-    if provider in {"openai", "gemini"}:
-        candidates.append(provider)
-    for name in REMOTE_PROVIDER_ORDER:
-        if name not in candidates and statuses.get(name, {}).get("available"):
-            candidates.append(name)
+    if preferred in {"openai", "gemini"}:
+        candidates = [preferred]
+    elif preferred in {"local", "online_db"}:
+        return None, preferred
+    else:
+        for name in REMOTE_PROVIDER_ORDER:
+            if statuses.get(name, {}).get("available"):
+                candidates.append(name)
 
     for name in candidates:
         if name == "openai":
@@ -3124,10 +4172,13 @@ def _build_model_prompt(message: str, issue_signature: str, context: str) -> str
     return (
         "You are Ctrl + You, a chat-first Windows desktop assistant.\n"
         "Carry conversation memory naturally, but answer the current user message first.\n"
-        "If the current message is general conversation, reply naturally and helpfully.\n"
+        "If the current message is general conversation or a broad factual question unrelated to the PC, answer it directly and helpfully instead of refusing just because it is not a Windows task.\n"
         "If the current message is a Windows error, fix request, or desktop command, switch into troubleshooter mode and prioritize the safest approved local action.\n"
         "Only recommend actions from the approved action registry below. Never invent commands, keyboard control, mouse control, or registry edits.\n"
         "You may return parameterized actions for approved local controls such as volume, brightness, mute, media transport, app launch tasks, website opens, and media platform actions.\n"
+        "For broad knowledge answers, it is valid to return no actions and no manual steps.\n"
+        "Format chat text cleanly for a desktop chat UI: use short paragraphs, blank lines between sections, markdown headings only when helpful, and one item per line for lists.\n"
+        "If you provide a list, write each numbered or bulleted item on its own line. Do not collapse a whole list into one long paragraph.\n"
         "Favor the highest-likelihood successful action first, then concise manual steps.\n"
         "Return strict JSON only. No markdown.\n"
         "Schema: {\"response\": string, \"issue_signature\": string, \"actions\": [{\"id\": string, \"params\": object}], \"manual_steps\": [string]}\n"
@@ -3207,34 +4258,42 @@ def _gemini_response(message: str, issue_signature: str, context: str) -> dict[s
     if client is None:
         return None
 
-    try:
-        request_kwargs: dict[str, Any] = {
-            "model": GEMINI_MODEL,
-            "contents": _build_model_prompt(message, issue_signature, context),
-        }
-        if genai_types is not None:
-            request_kwargs["config"] = genai_types.GenerateContentConfig(
-                response_mime_type="application/json"
-            )
-        response = client.models.generate_content(**request_kwargs)
-        raw_text = (response.text or "").strip()
-        payload = json.loads(_extract_json(raw_text))
-    except json.JSONDecodeError:
-        _remember_runtime_error("gemini", "Gemini returned an invalid structured response. Falling back to the local assistant.")
-        return None
-    except Exception as exc:
-        if genai_errors is not None and isinstance(exc, genai_errors.ClientError):
-            _remember_runtime_error("gemini", _friendly_provider_error("gemini", exc))
-            return None
-        _remember_runtime_error("gemini", _friendly_provider_error("gemini", exc))
-        return None
+    request_kwargs: dict[str, Any] = {
+        "model": GEMINI_MODEL,
+        "contents": _build_model_prompt(message, issue_signature, context),
+    }
+    if genai_types is not None:
+        request_kwargs["config"] = genai_types.GenerateContentConfig(
+            response_mime_type="application/json"
+        )
 
-    _clear_runtime_error("gemini")
-    return _parse_model_payload(payload, issue_signature, "gemini")
+    retry_delays = (0.8, 1.6)
+    for attempt in range(len(retry_delays) + 1):
+        try:
+            response = client.models.generate_content(**request_kwargs)
+            raw_text = (response.text or "").strip()
+            payload = json.loads(_extract_json(raw_text))
+            _clear_runtime_error("gemini")
+            return _parse_model_payload(payload, issue_signature, "gemini")
+        except json.JSONDecodeError:
+            _remember_runtime_error("gemini", "Gemini returned an invalid structured response. Falling back to the local assistant.")
+            return None
+        except Exception as exc:
+            friendly_error = _friendly_provider_error("gemini", exc)
+            retryable = "retry in a moment" in friendly_error.lower()
+            if retryable and attempt < len(retry_delays):
+                time.sleep(retry_delays[attempt])
+                continue
+            _remember_runtime_error("gemini", friendly_error)
+            return None
+
+    return None
 
 
 def _remote_response(message: str, issue_signature: str, context: str, provider_preference: str) -> dict[str, Any] | None:
     provider, _status, _statuses = _resolve_provider(provider_preference)
+    if provider == "online_db":
+        return _online_db_response(message, issue_signature, context)
     if provider == "openai":
         return _openai_response(message, issue_signature, context)
     if provider == "gemini":
@@ -3246,18 +4305,82 @@ def _preferred_chat_provider(provider_preference: str, issue_signature: str) -> 
     normalized = _normalize_provider_preference(provider_preference)
     selected_provider, _selected_status, statuses = _resolve_provider(normalized)
 
+    if normalized in {"openai", "gemini", "local", "online_db"}:
+        return normalized
+
     if issue_signature not in {"general_support", "assistant_overview"}:
         return selected_provider
 
-    if normalized in {"openai", "gemini"}:
-        if statuses[normalized]["available"]:
-            return normalized
-        for candidate in REMOTE_PROVIDER_ORDER:
-            if candidate != normalized and statuses[candidate]["available"]:
-                return candidate
-        return "local"
+    if statuses["online_db"]["available"]:
+        return "online_db"
 
     return selected_provider
+
+
+def _provider_only_fallback(provider_name: str, statuses: dict[str, dict[str, Any]], error_message: str = "") -> dict[str, Any]:
+    status = statuses.get(provider_name) or _local_status()
+    if provider_name == "online_db":
+        return {
+            "response": "Online DB mode is selected. I can use free web knowledge or open live search, but I will not jump to Gemini or OpenAI from this mode.",
+            "issue_signature": "general_support",
+            "actions": [],
+            "manual_steps": [
+                "Ask a factual or current-information question, or ask me to search/open a site.",
+                "Switch back to Auto, Gemini, or OpenAI if you want a full model-style answer instead.",
+            ],
+            "provider": "online_db",
+            "auto_run": False,
+        }
+
+    active_error = str(error_message or "").strip()
+    status_message = str(status.get("message", f"{provider_name.title()} is unavailable.") or "").strip()
+    if active_error:
+        configured = bool(status.get("available"))
+        manual_steps = [active_error]
+        if configured and status_message and status_message != active_error:
+            manual_steps.append(status_message)
+        manual_steps.append("Retry in a moment, or switch providers if you want another answer path.")
+        return {
+            "response": (
+                f"{provider_name.title()} is configured, but this request could not be completed right now."
+                if configured
+                else f"{provider_name.title()} only mode is selected, and that provider is not available right now."
+            ),
+            "issue_signature": "general_support",
+            "actions": [],
+            "manual_steps": manual_steps,
+            "provider": provider_name,
+            "auto_run": False,
+        }
+
+    return {
+        "response": f"{provider_name.title()} only mode is selected, and that provider is not available right now.",
+        "issue_signature": "general_support",
+        "actions": [],
+        "manual_steps": [
+            status.get("message", f"{provider_name.title()} is unavailable."),
+            "Switch providers if you want me to answer with another path.",
+        ],
+        "provider": provider_name,
+        "auto_run": False,
+    }
+
+
+def _gemini_online_db_escape_hatch(message: str, issue_signature: str, context: str) -> dict[str, Any] | None:
+    runtime_error = str(_recent_runtime_error("gemini") or "").strip()
+    if issue_signature not in {"general_support", "assistant_overview"}:
+        return None
+    if not runtime_error or "retry in a moment" not in runtime_error.lower():
+        return None
+
+    online_db_result = _online_db_response(message, issue_signature, context)
+    if online_db_result is None:
+        return None
+
+    manual_steps = list(online_db_result.get("manual_steps") or [])
+    manual_steps.insert(0, f"Gemini is temporarily overloaded, so I switched this broad factual request to the free online-db path. {runtime_error}")
+    online_db_result["manual_steps"] = manual_steps[:4]
+    return online_db_result
 
 
 def transcribe_audio(audio_bytes: bytes, mime_type: str, provider_preference: str = "auto") -> dict[str, str]:
@@ -3284,6 +4407,12 @@ def transcribe_audio(audio_bytes: bytes, mime_type: str, provider_preference: st
         transcript = client.audio.transcriptions.create(
             model=OPENAI_TRANSCRIBE_MODEL,
             file=audio_stream,
+            language=OPENAI_TRANSCRIBE_LANGUAGE,
+            prompt=(
+                "Transcribe short English desktop assistant commands and casual English chat. "
+                "Expected phrases include hello, open calculator, share screen, go live, stop voice, "
+                "set timer, open settings, and Windows troubleshooting terms. Do not translate."
+            ),
         )
     except Exception as exc:
         friendly_error = _friendly_provider_error("openai", exc)
@@ -3307,48 +4436,28 @@ def synthesize_speech(
     text: str,
     provider_preference: str = "auto",
     voice_profile: str = "neutral",
+    voice_engine: str = "auto",
 ) -> dict[str, str]:
-    provider, _status, _statuses = _resolve_provider(provider_preference)
-    if provider != "openai":
-        raise RuntimeError("Voice playback generation is currently available through OpenAI in this build.")
+    _selected_provider, _selected_status, provider_statuses = _resolve_provider(provider_preference)
+    normalized_engine = _normalize_tts_engine(voice_engine)
+    engine_chain = _resolve_tts_engine_chain(normalized_engine, voice_profile, provider_statuses)
+    if not engine_chain:
+        raise RuntimeError("Browser voice playback is handled directly in the desktop app. Choose Auto or another engine for backend speech.")
 
-    client, message = _get_openai_client()
-    if client is None:
-        raise RuntimeError(message or "OpenAI voice generation is not available.")
-
-    preferred_voice = OPENAI_TTS_VOICE_BY_PROFILE.get(voice_profile, OPENAI_TTS_VOICE)
-    voices_to_try: list[str] = [preferred_voice]
-    if preferred_voice != OPENAI_TTS_VOICE:
-        voices_to_try.append(OPENAI_TTS_VOICE)
-
-    audio_bytes = b""
-    for voice_name in voices_to_try:
+    failures: list[str] = []
+    for engine in engine_chain:
         try:
-            response = client.audio.speech.create(
-                model=OPENAI_TTS_MODEL,
-                voice=voice_name,
-                input=text,
-                response_format="mp3",
-            )
-            audio_bytes = response.read()
-            break
-        except Exception as exc:
-            if voice_name == voices_to_try[-1]:
-                friendly_error = _friendly_provider_error("openai", exc)
-                _remember_runtime_error("openai", friendly_error)
-                raise RuntimeError(friendly_error) from exc
+            return _synthesize_with_engine(engine, text, voice_profile)
+        except RuntimeError as exc:
+            failures.append(f"{TTS_ENGINE_LABELS.get(engine, engine)}: {exc}")
+            if normalized_engine != "auto":
+                break
 
-    if not audio_bytes:
-        raise RuntimeError("No voice audio was generated.")
-
-    _clear_runtime_error("openai")
-    encoded_audio = base64.b64encode(audio_bytes).decode("ascii")
-    return {
-        "provider": provider,
-        "model": OPENAI_TTS_MODEL,
-        "audio_data": f"data:audio/mpeg;base64,{encoded_audio}",
-        "message": message,
-    }
+    if len(failures) == 1:
+        raise RuntimeError(failures[0])
+    if failures:
+        raise RuntimeError(f"No configured voice engine succeeded. {' | '.join(failures[:3])}")
+    raise RuntimeError("No voice engine could be selected for this request.")
 
 
 def chat_reply(
@@ -3360,8 +4469,10 @@ def chat_reply(
 ) -> dict[str, Any]:
     issue_signature = _resolve_issue_signature(message, context)
     normalized_provider = "gemini" if prefer_gemini and provider_preference == "auto" else _normalize_provider_preference(provider_preference)
+    _selected_provider, _selected_status, provider_statuses = _resolve_provider(normalized_provider)
+    strict_provider = normalized_provider in {"openai", "gemini", "online_db", "local"}
     chat_provider = _preferred_chat_provider(normalized_provider, issue_signature)
-    prefer_remote_general_chat = chat_provider != "local" and issue_signature in {"general_support", "assistant_overview"}
+    prefer_remote_general_chat = chat_provider not in {"local", "online_db"} and issue_signature in {"general_support", "assistant_overview"}
 
     embedded_command = _embedded_command_response(message, context)
     if embedded_command is not None:
@@ -3391,6 +4502,21 @@ def chat_reply(
         if result is not None:
             result = _maybe_attach_exact_command(message, result)
             return _finalize_chat_result(message, result, allow_refresh=True)
+        if strict_provider and normalized_provider == "gemini":
+            online_db_result = _gemini_online_db_escape_hatch(message, issue_signature, context)
+            if online_db_result is not None:
+                online_db_result = _maybe_attach_exact_command(message, online_db_result)
+                return _finalize_chat_result(message, online_db_result, allow_refresh=True)
+        if strict_provider and normalized_provider != "local":
+            return _finalize_chat_result(
+                message,
+                _provider_only_fallback(
+                    normalized_provider,
+                    provider_statuses,
+                    error_message=_recent_runtime_error(normalized_provider) or "",
+                ),
+                allow_refresh=False,
+            )
 
     price_query = _price_query_response(message)
     if price_query is not None:
@@ -3401,6 +4527,22 @@ def chat_reply(
     if local_chat is not None:
         local_chat = _maybe_attach_exact_command(message, local_chat)
         return _finalize_chat_result(message, local_chat, allow_refresh=False)
+
+    if strict_provider and normalized_provider == "local":
+        return _finalize_chat_result(
+            message,
+            {
+                "response": "Local-only mode is selected. I can keep using local knowledge, commands, and fix flows, but I will not jump to online search or paid models from this mode.",
+                "issue_signature": "general_support",
+                "actions": [],
+                "manual_steps": [
+                    "Switch to Auto, Online DB, Gemini, or OpenAI if you want a broader answer path.",
+                ],
+                "provider": "local",
+                "auto_run": False,
+            },
+            allow_refresh=False,
+        )
 
     result = _local_response(issue_signature)
     result = _maybe_attach_exact_command(message, result)
