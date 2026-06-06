@@ -212,6 +212,7 @@ export default function AutoFix() {
     }
   }
 
+  const detailPageSuffix = likelyDllName ? `/${likelyDllName.replace('.dll', '').toLowerCase()}.dll.html` : ''
   const remoteSources = remoteSourceSeed.map((resource, index) => {
     const url = String(resource?.url || '').trim()
     const host = hostnameForUrl(url)
@@ -230,6 +231,12 @@ export default function AutoFix() {
   }).filter((resource) => resource.url)
     .filter((resource) => isDllRemoteAutomationSource(resource, currentAnalysis))
     .sort((left, right) => scoreRemoteSource(right) - scoreRemoteSource(left))
+    .filter((resource, index, list) => {
+      if (!detailPageSuffix || !resource.host.endsWith('dll-files.com')) return true
+      const preferredExists = list.some((item) => item.host === resource.host && String(item.url).toLowerCase().endsWith(detailPageSuffix))
+      if (!preferredExists) return true
+      return String(resource.url).toLowerCase().endsWith(detailPageSuffix)
+    })
 
   useEffect(() => {
     let cancelled = false
@@ -898,7 +905,7 @@ export default function AutoFix() {
   }
 
   return (
-    <div className="space-y-5 animate-fade-in max-w-4xl">
+    <div className="w-full space-y-5 animate-fade-in">
       <div className="text-[10px] font-mono text-[#00F5D4]">// GUIDED FIX</div>
 
       <div className="card p-4 flex items-start gap-3">
@@ -1222,24 +1229,14 @@ export default function AutoFix() {
                         Trust Domain
                       </button>
                     ) : (
-                      <>
-                        <button
-                          onClick={() => handleOpenRemoteBrowser(resource, { autoDeploy: Boolean(targetExecutablePath) })}
-                          disabled={!downloadPolicy.allow_remote_downloads || remoteBrowserBusy === resource.id}
-                          className="inline-flex items-center gap-2 px-3 py-2 rounded-lg bg-[#11161F] border border-[#00F5D4]/30 text-[#00F5D4] text-xs font-mono hover:bg-[#151B25] disabled:opacity-50 disabled:cursor-not-allowed transition-colors cursor-pointer"
-                        >
-                          {remoteBrowserBusy === resource.id ? <Loader2 size={12} className="animate-spin" /> : <ExternalLink size={12} />}
-                          {remoteBrowserBusy === resource.id ? 'Opening browser...' : targetExecutablePath ? 'Open Browser + Auto Try' : 'Open Selenium Browser'}
-                        </button>
-                        <button
-                          onClick={() => handleRemoteDllRepair(resource)}
-                          disabled={!targetExecutablePath || !downloadPolicy.allow_remote_downloads || remoteRepairBusy === resource.id}
-                          className="inline-flex items-center gap-2 px-3 py-2 rounded-lg bg-[#4F8CFF]/10 border border-[#4F8CFF]/30 text-[#B6D3FF] text-xs font-mono hover:bg-[#4F8CFF]/20 disabled:opacity-50 disabled:cursor-not-allowed transition-colors cursor-pointer"
-                        >
-                          {remoteRepairBusy === resource.id ? <Loader2 size={12} className="animate-spin" /> : <Play size={12} />}
-                          {remoteRepairBusy === resource.id ? 'Running remote repair...' : 'Download + Try Automatically'}
-                        </button>
-                      </>
+                      <button
+                        onClick={() => handleOpenRemoteBrowser(resource, { autoDeploy: Boolean(targetExecutablePath) })}
+                        disabled={!downloadPolicy.allow_remote_downloads || remoteBrowserBusy === resource.id}
+                        className="inline-flex items-center gap-2 px-3 py-2 rounded-lg bg-[#11161F] border border-[#00F5D4]/30 text-[#00F5D4] text-xs font-mono hover:bg-[#151B25] disabled:opacity-50 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                      >
+                        {remoteBrowserBusy === resource.id ? <Loader2 size={12} className="animate-spin" /> : <ExternalLink size={12} />}
+                        {remoteBrowserBusy === resource.id ? 'Opening browser...' : targetExecutablePath ? 'Open Browser + Auto Try' : 'Open Browser'}
+                      </button>
                     )}
                   </div>
                 </div>

@@ -173,7 +173,8 @@ export default function Dashboard() {
     uptime: '--',
   }
   const metrics = dashboard?.metrics || { cpu: 0, memory: 0, activity: 0 }
-  const recent = dashboard?.recentErrors?.length ? dashboard.recentErrors : history.slice(0, 4)
+  const recentSource = dashboard?.recentErrors?.length ? dashboard.recentErrors : history
+  const recent = recentSource.slice(0, 10)
   const assistantSummary = assistantStatus.provider === 'local'
     ? assistantPreference === 'local'
       ? 'local mode ready'
@@ -323,18 +324,23 @@ export default function Dashboard() {
         </div>
       </div>
 
-      <div className="grid min-h-[300px] grid-cols-1 gap-4 lg:grid-cols-3 xl:min-h-0 xl:flex-1">
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-3 xl:min-h-0 xl:flex-1">
         <div className="flex min-h-0 flex-col lg:col-span-2">
           <SectionLabel
-            right={<span className="text-[10px] text-[#596577]">{recent.length} visible</span>}
+            right={(
+              <span className="text-[10px] text-[#596577]">
+                showing {recent.length}
+                {recentSource.length > recent.length ? ` of ${recentSource.length}` : ''}
+              </span>
+            )}
           >
             Recent issues
           </SectionLabel>
-          <div className="card flex min-h-0 flex-1 flex-col overflow-hidden bg-[#111620]/90 shadow-[0_20px_60px_rgba(0,0,0,0.18)]">
+          <div className="card flex flex-col overflow-hidden bg-[#111620]/90 shadow-[0_20px_60px_rgba(0,0,0,0.18)] xl:min-h-0 xl:flex-1">
             {recent.length === 0 ? (
               <div className="p-8 text-center text-sm text-[#596577]">No analyses stored yet.</div>
             ) : (
-              <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain pr-1 lg:max-h-[292px] xl:max-h-none">
+              <div className="dashboard-recent-scroll min-h-0 flex-1 overflow-y-auto overscroll-contain pr-1">
                 {recent.map((entry, index) => (
                   <div
                     key={entry.id}

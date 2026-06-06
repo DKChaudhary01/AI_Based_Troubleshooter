@@ -216,13 +216,21 @@ export function AppProvider({ children }) {
       read: notificationsOpen,
     }
 
-    setNotification({ msg, type })
+    setNotification(entry)
     setNotifications((prev) => [entry, ...prev].slice(0, SESSION_NOTIFICATION_LIMIT))
     if (shouldPersistEvent(entry)) {
       setEventLog((prev) => [entry, ...prev].slice(0, EVENT_LOG_LIMIT))
     }
-    timeoutRef.current = window.setTimeout(() => setNotification(null), 3500)
+    timeoutRef.current = window.setTimeout(() => setNotification(null), 4200)
   }, [notificationsOpen])
+
+  const dismissActiveNotification = useCallback(() => {
+    if (timeoutRef.current) {
+      window.clearTimeout(timeoutRef.current)
+      timeoutRef.current = null
+    }
+    setNotification(null)
+  }, [])
 
   const markNotificationsRead = useCallback(() => {
     setNotifications((prev) => prev.map((item) => (item.read ? item : { ...item, read: true })))
@@ -244,11 +252,17 @@ export function AppProvider({ children }) {
 
   const dismissNotificationItem = useCallback((id) => {
     setNotifications((prev) => prev.filter((item) => item.id !== id))
+    setNotification((current) => (current?.id === id ? null : current))
   }, [])
 
   const clearNotificationHistory = useCallback(() => {
     setNotifications([])
     setNotificationsOpen(false)
+    setNotification(null)
+    if (timeoutRef.current) {
+      window.clearTimeout(timeoutRef.current)
+      timeoutRef.current = null
+    }
   }, [])
 
   const dismissEventLogItem = useCallback((id) => {
@@ -426,6 +440,7 @@ export function AppProvider({ children }) {
       notificationsOpen,
       toggleNotifications,
       closeNotifications,
+      dismissActiveNotification,
       dismissNotificationItem,
       clearNotificationHistory,
       dismissEventLogItem,
@@ -440,17 +455,6 @@ export function AppProvider({ children }) {
       refreshTick,
     }}>
       {children}
-      {notification && (
-        <div className={`fixed top-6 right-6 z-[9999] flex max-w-[420px] items-center gap-3 rounded-lg border px-4 py-3 text-sm font-mono shadow-[0_20px_60px_rgba(0,0,0,0.35)] backdrop-blur-xl animate-slide-up
-          ${notification.type === 'success'
-            ? 'bg-[#071A17]/95 border-[#06D6A0]/35 text-[#8FFFEF]'
-            : 'bg-[#210B0F]/95 border-[#FF4D4D]/35 text-[#FF9A9A]'
-          }`}
-        >
-          <span>{notification.type === 'success' ? 'OK' : 'ERR'}</span>
-          {notification.msg}
-        </div>
-      )}
     </AppContext.Provider>
   )
 }

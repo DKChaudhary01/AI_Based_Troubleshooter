@@ -10,6 +10,7 @@ import {
   LayoutDashboard,
   MessageSquare,
   Monitor,
+  Boxes,
   Search,
   Settings,
   Wrench,
@@ -80,8 +81,9 @@ export const NAV_ITEMS = [
   { to: '/driver-booster', icon: DriverBoosterIcon, label: 'Driver Booster', shortcut: '5', description: 'Scan hardware IDs, drivers, runtimes, and official update options.' },
   { to: '/optimizer', icon: Gauge, label: 'Optimizer', shortcut: '6', description: 'Free disk space, reduce background load, and run AI deep-clean planning.' },
   { to: '/event-viewer', icon: LogsIcon, label: 'Logs', shortcut: '7', description: 'Priority app events and persistent notification history across sessions.' },
-  { to: '/system', icon: Monitor, label: 'System', shortcut: '8', description: 'Machine, runtime, package, environment, and install/update details.' },
-  { to: '/history', icon: Clock, label: 'History', shortcut: '9', description: 'Past analyses, feedback, fixes, and assistant memory.' },
+  { to: '/system', icon: Monitor, label: 'System', shortcut: '8', description: 'Machine, environment, hardware, and live operating-system details.' },
+  { to: '/toolkit', icon: Boxes, label: 'Toolkit', shortcut: '9', description: 'Runtimes, SDK-style dependencies, package versions, and install/update controls.' },
+  { to: '/history', icon: Clock, label: 'History', shortcut: '0', description: 'Past analyses, feedback, fixes, and assistant memory.' },
 ]
 
 const NAV_ITEM_MOTION = {

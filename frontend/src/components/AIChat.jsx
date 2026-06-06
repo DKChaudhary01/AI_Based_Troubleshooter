@@ -20,6 +20,7 @@ import {
   Monitor,
   Copy,
   ChevronRight,
+  ChevronDown,
   Globe2,
 } from 'lucide-react'
 import {
@@ -1969,7 +1970,7 @@ export default function AIChat({ onClose, embedded = false, appSettings = {}, up
           ? 'Voice draft is in the box. Edit it or press send.'
           : ''
   const shellClasses = embedded
-    ? 'flex min-h-0 flex-1 flex-col overflow-hidden rounded-[30px] border border-[#1A2432] bg-[linear-gradient(180deg,rgba(14,18,26,0.98),rgba(9,12,18,0.98))] shadow-[0_24px_80px_rgba(0,0,0,0.32)] animate-slide-up'
+    ? 'flex h-full min-h-0 flex-1 flex-col overflow-hidden rounded-[30px] border border-[#1A2432] bg-[linear-gradient(180deg,rgba(14,18,26,0.98),rgba(9,12,18,0.98))] shadow-[0_24px_80px_rgba(0,0,0,0.32)] animate-slide-up'
     : 'flex h-full w-[440px] min-w-[440px] flex-col border-l border-[#1E2433] bg-[#0F1117] animate-slide-up'
   const shellHeaderWidth = embedded ? 'mx-auto w-full max-w-[1088px]' : ''
   const messagesWidth = embedded ? 'mx-auto w-full max-w-[1088px] space-y-5' : 'space-y-4'
@@ -2060,19 +2061,23 @@ export default function AIChat({ onClose, embedded = false, appSettings = {}, up
               </div>
             </div>
             <div className="flex flex-col items-end gap-2 flex-shrink-0">
-              <label className="relative rounded-xl border border-[#1E2433] bg-[#121722] px-2.5 py-2 text-[10px] font-mono text-[#8892A4]">
-                <select
-                  value={assistantPreference}
-                  onChange={(event) => setAssistantPreference(event.target.value)}
-                  className="appearance-none bg-transparent pr-4 outline-none text-[#E8ECF4]"
-                  title={selectedProviderStatus?.message || 'Choose the assistant provider'}
-                >
-                  <option value="auto" className="bg-[#121722] text-[#E8ECF4]">Auto</option>
-                  <option value="openai" className="bg-[#121722] text-[#E8ECF4]">OpenAI</option>
-                  <option value="gemini" className="bg-[#121722] text-[#E8ECF4]">Gemini</option>
-                  <option value="online_db" className="bg-[#121722] text-[#E8ECF4]">Online DB</option>
-                  <option value="local" className="bg-[#121722] text-[#E8ECF4]">Local</option>
-                </select>
+              <label className="assistant-panel-select">
+                <span className="assistant-panel-select-label">Model route</span>
+                <div className="assistant-panel-select-shell">
+                  <select
+                    value={assistantPreference}
+                    onChange={(event) => setAssistantPreference(event.target.value)}
+                    className="assistant-panel-select-input"
+                    title={selectedProviderStatus?.message || 'Choose the assistant provider'}
+                  >
+                    <option value="auto" className="bg-[#121722] text-[#E8ECF4]">Auto</option>
+                    <option value="openai" className="bg-[#121722] text-[#E8ECF4]">OpenAI</option>
+                    <option value="gemini" className="bg-[#121722] text-[#E8ECF4]">Gemini</option>
+                    <option value="online_db" className="bg-[#121722] text-[#E8ECF4]">Online DB</option>
+                    <option value="local" className="bg-[#121722] text-[#E8ECF4]">Local</option>
+                  </select>
+                  <ChevronDown size={13} className="pointer-events-none text-[#6D7A90]" />
+                </div>
               </label>
               <button
                 onClick={() => setLivePanelExpanded((value) => !value)}
@@ -2179,7 +2184,7 @@ export default function AIChat({ onClose, embedded = false, appSettings = {}, up
       </div>
       )}
 
-      <div className="flex-1 overflow-y-auto px-4 py-5">
+        <div className="assistant-message-scroll min-h-0 flex-1 overflow-y-auto px-4 py-5">
         <div className={messagesWidth}>
         {messages.map((message, messageIndex) => {
           const isPinnedIntroMessage = messageIndex === 0
@@ -2332,18 +2337,21 @@ export default function AIChat({ onClose, embedded = false, appSettings = {}, up
         <div className={`voice-composer-shell ${liveVisualActive ? 'voice-active' : ''} ${listening ? 'voice-listening' : ''} ${speaking ? 'voice-speaking' : ''}`}>
           <label className="assistant-model-select">
             <span className="assistant-model-label">Model</span>
-            <select
-              value={assistantPreference}
-              onChange={(event) => setAssistantPreference(event.target.value)}
-              className="assistant-model-input"
-              title={selectedProviderStatus?.message || 'Choose the assistant provider'}
-            >
-              {modelOptions.map((option) => (
-                <option key={option.value} value={option.value} className="bg-[#121722] text-[#E8ECF4]">
-                  {option.label}
-                </option>
-              ))}
-            </select>
+            <div className="relative">
+              <select
+                value={assistantPreference}
+                onChange={(event) => setAssistantPreference(event.target.value)}
+                className="assistant-model-input"
+                title={selectedProviderStatus?.message || 'Choose the assistant provider'}
+              >
+                {modelOptions.map((option) => (
+                  <option key={option.value} value={option.value} className="bg-[#121722] text-[#E8ECF4]">
+                    {option.label}
+                  </option>
+                ))}
+              </select>
+              <ChevronDown size={14} className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-[#6D7A90]" />
+            </div>
           </label>
 
           <div className="relative min-w-0 flex-1">

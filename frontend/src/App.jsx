@@ -12,6 +12,7 @@ import History from './pages/History'
 import Optimizer from './pages/Optimizer'
 import DriverBooster from './pages/DriverBooster'
 import EventViewer from './pages/EventViewer'
+import Toolkit from './pages/Toolkit'
 import AIChat from './components/AIChat'
 import { AppProvider, useApp } from './utils/AppContext'
 import {
@@ -282,6 +283,17 @@ function AppShell() {
   }, [appSettings])
 
   useEffect(() => {
+    if (typeof window === 'undefined') return undefined
+
+    const handleContextMenu = (event) => {
+      event.preventDefault()
+    }
+
+    window.addEventListener('contextmenu', handleContextMenu)
+    return () => window.removeEventListener('contextmenu', handleContextMenu)
+  }, [])
+
+  useEffect(() => {
     if (typeof window === 'undefined') return
     if (window.sessionStorage.getItem(SESSION_BOOT_REDIRECT_KEY)) return
 
@@ -470,6 +482,7 @@ function AppShell() {
                 <Route path="/analyzer" element={<PageShell><ErrorAnalyzer /></PageShell>} />
                 <Route path="/autofix" element={<PageShell><AutoFix /></PageShell>} />
                 <Route path="/system" element={<PageShell><SystemInfo /></PageShell>} />
+                <Route path="/toolkit" element={<PageShell><Toolkit /></PageShell>} />
                 <Route path="/history" element={<PageShell><History /></PageShell>} />
                 <Route path="/optimizer" element={<PageShell><Optimizer /></PageShell>} />
                 <Route path="/driver-booster" element={<PageShell><DriverBooster /></PageShell>} />

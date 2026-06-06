@@ -102,7 +102,7 @@ export default function History() {
   }
 
   return (
-    <div className="space-y-5 animate-fade-in max-w-3xl">
+    <div className="w-full space-y-5 animate-fade-in">
       <div className="flex items-center justify-between gap-3 flex-wrap">
         <div className="text-[10px] font-mono text-[#00F5D4]">// ANALYSIS HISTORY</div>
         <div className="flex items-center gap-2">

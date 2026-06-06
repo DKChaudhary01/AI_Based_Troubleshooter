@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react'
 import {
   AlertTriangle,
   HardDrive,
+  Info,
   Loader2,
   RefreshCw,
   Rocket,
@@ -167,16 +168,29 @@ export default function Optimizer() {
     return (drive.free_percent || 0) < (worst.free_percent || 0) ? drive : worst
   }, null)
   const showOptimizerSkeleton = loading && !overview
+  const optimizerInfoText = 'Ctrl+6 opens Optimizer. Quick cleanup stays lightweight by default, while process trimming and uninstall cleanup remain opt-in.'
 
   return (
-    <div className="space-y-5 animate-fade-in max-w-6xl">
+    <div className="w-full space-y-5 animate-fade-in">
       <div className="flex items-center justify-between gap-4 flex-wrap">
         <div>
           <div className="text-[10px] font-mono text-[#00F5D4]">// PERFORMANCE OPTIMIZER</div>
-          <div className="mt-1 text-xl font-display font-bold text-[#E8ECF4]">Free space, trim background load, and tidy stale app entries</div>
-          <div className="mt-1 text-sm text-[#8892A4]">
-            `Ctrl+6` opens this workspace. Quick optimize is safe by default, and the riskier cleanup steps stay opt-in.
+          <div className="mt-1 flex items-center gap-2">
+            <div className="text-xl font-display font-bold text-[#E8ECF4]">Free space, background load, stale entries</div>
+            <div className="group relative">
+              <button
+                type="button"
+                className="flex h-6 w-6 items-center justify-center rounded-full border border-[#00F5D4]/24 bg-[#0A171D] text-[#00F5D4] transition-colors hover:border-[#00F5D4]/42"
+                aria-label="Optimizer help"
+              >
+                <Info size={12} />
+              </button>
+              <div className="pointer-events-none invisible absolute left-full top-1/2 z-20 ml-3 w-[280px] -translate-y-1/2 rounded-2xl border border-[#1E2433] bg-[#091018] px-3 py-3 text-[10px] font-mono leading-relaxed text-[#B8C4D8] opacity-0 shadow-[0_18px_46px_rgba(0,0,0,0.42)] transition-all duration-150 group-hover:visible group-hover:opacity-100">
+                {optimizerInfoText}
+              </div>
+            </div>
           </div>
+          <div className="mt-1 text-sm text-[#8892A4]">Choose only the cleanup you want to run.</div>
         </div>
         <div className="flex items-center gap-2">
           <button
@@ -223,10 +237,10 @@ export default function Optimizer() {
         <>
       <DeepCleanPlanner drives={drives} showNotification={showNotification} />
 
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+      <div className="grid grid-cols-1 xl:grid-cols-[0.95fr_1.05fr_0.8fr] gap-4">
         <SectionCard
           title="Space Snapshot"
-          subtitle={lowSpaceDrive ? `${lowSpaceDrive.path} has ${lowSpaceDrive.free_human} free right now.` : 'Live disk space across your local drives.'}
+          subtitle={lowSpaceDrive ? `${lowSpaceDrive.path} is the tightest drive right now.` : 'Live disk space across local drives.'}
           actions={<HardDrive size={14} className="text-[#FFD166]" />}
         >
           <div className="grid gap-3">
@@ -264,8 +278,8 @@ export default function Optimizer() {
         </SectionCard>
 
         <SectionCard
-          title="Quick Optimize"
-          subtitle="This cleans temporary junk files first. It is the safest one-click reclaim task in this workspace."
+          title="Quick Temp Cleanup"
+          subtitle="Low-risk temp and junk cleanup."
           actions={<Sparkles size={14} className="text-[#00F5D4]" />}
         >
           <label className="flex items-start gap-3 rounded-2xl border border-[#1E2433] bg-[#0E121A] px-3 py-3 cursor-pointer">
@@ -282,8 +296,8 @@ export default function Optimizer() {
               </div>
               <div className="mt-2 space-y-1">
                 {(junk.locations || []).map((item) => (
-                  <div key={item.path} className="text-[10px] font-mono text-[#4A5568]">
-                    {item.path} | {item.estimated_human || formatBytes(item.estimated_bytes)} | {item.candidate_count || 0} files
+                  <div key={item.path} className="text-[10px] font-mono text-[#4A5568] truncate">
+                    {item.path} | {item.estimated_human || formatBytes(item.estimated_bytes)}
                   </div>
                 ))}
               </div>
@@ -293,7 +307,7 @@ export default function Optimizer() {
 
         <SectionCard
           title="Selection Summary"
-          subtitle="Pick the cleanup areas you want, then run them in one go."
+          subtitle="Current run scope."
           actions={<AlertTriangle size={14} className="text-[#4F8CFF]" />}
         >
           <div className="space-y-3 text-[11px] text-[#8892A4]">
@@ -309,17 +323,14 @@ export default function Optimizer() {
               <span>Stale uninstall entries</span>
               <span className="font-mono text-[#E8ECF4]">{selectedSummary.registry}</span>
             </div>
-            <div className="rounded-2xl border border-[#1E2433] bg-[#0E121A] px-3 py-3 text-[10px] leading-relaxed text-[#4A5568]">
-              Background-process closing can stop sync clients or app helpers. Registry cleanup always exports a backup before removal, and machine-wide entries may ask for admin approval.
-            </div>
           </div>
         </SectionCard>
       </div>
 
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
         <SectionCard
-          title="Idle Background Processes"
-          subtitle="These are heavier background processes without a visible main window. Select only what you are comfortable closing."
+          title="Idle App Background Processes"
+          subtitle="Heavy non-system processes that look idle."
           actions={
             <div className="flex items-center gap-2">
               <button
@@ -371,7 +382,7 @@ export default function Optimizer() {
 
         <SectionCard
           title="Stale Uninstall Registry Entries"
-          subtitle="These look like leftover app entries whose uninstaller or install location no longer exists. Backups are exported before removal."
+          subtitle="Leftover uninstall entries with missing paths or uninstallers."
           actions={
             <div className="flex items-center gap-2">
               <button

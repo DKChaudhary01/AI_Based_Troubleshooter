@@ -80,26 +80,6 @@ function normalizeActionParams(params) {
   return params && typeof params === 'object' && !Array.isArray(params) ? params : {}
 }
 
-function buildRuntimeFindings(runtimeData) {
-  return (runtimeData?.items || []).map((runtime) => {
-    const action = runtime.update_action || runtime.install_action || null
-    return {
-      id: `runtime:${runtime.key}`,
-      type: 'runtime',
-      title: runtime.name,
-      subtitle: runtime.version || 'not detected',
-      status: runtime.status,
-      problem: runtime.status !== 'ok',
-      severity: runtime.status === 'ok' ? 'ok' : 'warning',
-      detail: runtime.status === 'ok'
-        ? `${runtime.name} is installed. You can still manage/update it if needed.`
-        : `${runtime.name} is missing and may be needed by games, launchers, developer tools, or installers.`,
-      action,
-      resources: [],
-    }
-  })
-}
-
 function buildDriverFindings(driverData) {
   return (driverData?.devices || []).map((device, index) => ({
     id: `driver:${device.hardware_id || device.device_name || index}`,
@@ -121,45 +101,68 @@ function buildDriverFindings(driverData) {
 
 function buildGameDependencyFindings(runtimeData) {
   const runtimes = runtimeData?.items || []
-  const hasDirectRuntime = runtimes.some((item) => /directx|vc\+\+|visual/i.test(`${item.name} ${item.key}`))
-  return [
+  const runtimeMap = new Map(runtimes.map((item) => [String(item.key || '').toLowerCase(), item]))
+  const runtimeFamilies = [
     {
       id: 'game:directx-june-2010',
-      type: 'game',
+      key: 'directx',
       title: 'DirectX End-User Runtimes',
-      subtitle: hasDirectRuntime ? 'review recommended' : 'classic game prerequisite',
-      status: 'review',
-      severity: 'warning',
-      problem: true,
+      subtitle: 'legacy game component',
       detail: 'Older games and mods often need legacy DirectX side-by-side files even when modern DirectX is installed.',
-      action: null,
-      resources: [
-        {
-          label: 'Microsoft DirectX Runtime',
-          url: 'https://www.microsoft.com/en-us/download/details.aspx?id=8109',
-          kind: 'official',
-        },
-      ],
+      resources: [{ label: 'Microsoft DirectX Runtime', url: 'https://www.microsoft.com/en-us/download/details.aspx?id=8109', kind: 'official' }],
     },
     {
-      id: 'game:vcredist',
-      type: 'game',
-      title: 'Visual C++ Redistributables',
+      id: 'game:vcredist-x86',
+      key: 'vcredist-x86',
+      title: 'Visual C++ Redistributable (x86)',
       subtitle: 'game/app runtime pack',
-      status: 'review',
-      severity: 'warning',
-      problem: true,
-      detail: 'Many game launch failures are caused by missing VC++ runtime families. Install from Microsoft first.',
-      action: null,
-      resources: [
-        {
-          label: 'Microsoft VC++ Redistributable',
-          url: 'https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist',
-          kind: 'official',
-        },
-      ],
+      detail: 'A lot of games still need 32-bit VC++ families even on 64-bit Windows.',
+      resources: [{ label: 'Microsoft VC++ Redistributable', url: 'https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist', kind: 'official' }],
+    },
+    {
+      id: 'game:vcredist-x64',
+      key: 'vcredist-x64',
+      title: 'Visual C++ Redistributable (x64)',
+      subtitle: 'game/app runtime pack',
+      detail: 'Modern games, launchers, and helper tools usually need the current 64-bit VC++ runtime family.',
+      resources: [{ label: 'Microsoft VC++ Redistributable', url: 'https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist', kind: 'official' }],
+    },
+    {
+      id: 'game:openal',
+      key: 'openal',
+      title: 'OpenAL',
+      subtitle: 'legacy audio component',
+      detail: 'Some older games still rely on OpenAL for audio initialization and effects.',
+      resources: [{ label: 'OpenAL installer', url: 'https://www.openal.org/downloads/', kind: 'official' }],
+    },
+    {
+      id: 'game:dotnet',
+      key: 'dotnet-desktop',
+      title: '.NET Desktop Runtime',
+      subtitle: 'launcher and helper dependency',
+      detail: 'Game launchers and support apps often depend on a recent .NET Desktop Runtime.',
+      resources: [{ label: '.NET downloads', url: 'https://dotnet.microsoft.com/en-us/download/dotnet', kind: 'official' }],
     },
   ]
+
+  return runtimeFamilies.map((family) => {
+    const runtime = runtimeMap.get(family.key)
+    const healthy = runtime?.status === 'ok'
+    return {
+      id: family.id,
+      type: 'component',
+      title: family.title,
+      subtitle: healthy ? `${family.subtitle} | installed` : `${family.subtitle} | review recommended`,
+      status: healthy ? 'ok' : 'missing',
+      severity: healthy ? 'ok' : 'warning',
+      problem: !healthy,
+      detail: healthy
+        ? `${family.detail} Current state looks usable, but you can still reinstall it from the official source if a game specifically asks for it.`
+        : family.detail,
+      action: runtime?.update_action || runtime?.install_action || null,
+      resources: family.resources,
+    }
+  })
 }
 
 function ScanLane({ step, active, done, index }) {
@@ -233,7 +236,6 @@ export default function DriverBooster() {
   const findings = useMemo(() => {
     const combined = [
       ...buildDriverFindings(driverData),
-      ...buildRuntimeFindings(runtimeData),
       ...buildGameDependencyFindings(runtimeData),
     ]
     return combined.sort((a, b) => Number(b.problem) - Number(a.problem))

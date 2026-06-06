@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Database,
   HardDrive,
+  Info,
   Loader2,
   Search,
   ShieldCheck,
@@ -115,13 +116,14 @@ function CandidateCard({ candidate, selected, onToggle }) {
 }
 
 function ScanStage({ active }) {
+  const stages = ['Drive map', 'Cache graph', 'Risk filter', 'AI summary']
   return (
-    <div className="deep-clean-radar rounded-3xl border border-[#1E2433] bg-[#090D13] p-4">
+    <div className={`deep-clean-radar rounded-3xl border border-[#1E2433] bg-[#090D13] p-4 ${active ? 'deep-clean-radar-active' : ''}`}>
       <div className="flex items-center justify-between gap-4">
         <div>
-          <div className="text-[10px] font-mono uppercase tracking-[0.26em] text-[#00F5D4]">AI scan pipeline</div>
+          <div className="text-[10px] font-mono uppercase tracking-[0.26em] text-[#00F5D4]">Deep clean scan</div>
           <div className="mt-2 text-sm font-display font-semibold text-[#F8FAFC]">
-            {active ? 'Mapping caches, apps, build outputs, and risk boundaries...' : 'Ready to scan this machine dynamically'}
+            {active ? 'Mapping caches, apps, build outputs, and risk boundaries...' : 'Ready to scan this machine'}
           </div>
         </div>
         <div className="relative h-14 w-14 shrink-0 rounded-2xl border border-[#00F5D4]/25 bg-[#00F5D4]/10">
@@ -130,12 +132,12 @@ function ScanStage({ active }) {
         </div>
       </div>
       <div className="mt-4 grid grid-cols-4 gap-2">
-        {['Drive map', 'Cache graph', 'Risk filter', 'AI summary'].map((label, index) => (
+        {stages.map((label, index) => (
           <div key={label} className="rounded-2xl border border-[#1E2433] bg-[#101722] px-3 py-3">
-            <div className={`h-1.5 rounded-full bg-[#1E2433] overflow-hidden ${active ? 'deep-clean-bar' : ''}`}>
+            <div className="deep-clean-progress-track">
               <div
-                className="h-full rounded-full bg-gradient-to-r from-[#4F8CFF] via-[#00F5D4] to-[#FFD166]"
-                style={{ width: active ? `${55 + index * 10}%` : '22%' }}
+                className={`deep-clean-progress-fill ${active ? 'is-active' : ''}`}
+                style={{ '--scan-delay': `${index * 0.16}s` }}
               />
             </div>
             <div className="mt-2 text-[10px] font-mono text-[#6D7A90]">{label}</div>
@@ -169,6 +171,11 @@ export default function DeepCleanPlanner({ drives = [], showNotification }) {
   )
   const selectedBytes = selectedCandidates.reduce((sum, item) => sum + Number(item.estimated_bytes || 0), 0)
   const executableIds = candidates.filter((item) => item.executable).map((item) => item.id)
+  const guardrails = scan?.planner?.guardrails || [
+    'Personal folders are review-only.',
+    'Windows component stores are blocked.',
+    'Cache paths are discovered dynamically.',
+  ]
 
   function toggleCandidate(id) {
     setSelectedIds((prev) => (prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]))
@@ -223,9 +230,26 @@ export default function DeepCleanPlanner({ drives = [], showNotification }) {
             <Sparkles size={13} />
             AI Deep Clean
           </div>
-          <h2 className="mt-2 text-xl font-display font-bold text-[#F8FAFC]">Scan, reason, select, then clean with guardrails</h2>
+          <div className="mt-2 flex items-center gap-2">
+            <h2 className="text-xl font-display font-bold text-[#F8FAFC]">Smart cleanup with clear risk lanes</h2>
+            <div className="group relative">
+              <button
+                type="button"
+                className="flex h-6 w-6 items-center justify-center rounded-full border border-[#00F5D4]/24 bg-[#0A171D] text-[#00F5D4] transition-colors hover:border-[#00F5D4]/42"
+                aria-label="Deep Clean guardrails"
+              >
+                <Info size={12} />
+              </button>
+              <div className="pointer-events-none invisible absolute left-full top-1/2 z-20 ml-3 w-[280px] -translate-y-1/2 rounded-2xl border border-[#1E2433] bg-[#091018] px-3 py-3 text-[10px] font-mono leading-relaxed text-[#B8C4D8] opacity-0 shadow-[0_18px_46px_rgba(0,0,0,0.42)] transition-all duration-150 group-hover:visible group-hover:opacity-100">
+                <div className="mb-2 text-[10px] uppercase tracking-[0.18em] text-[#FFD166]">Guardrails</div>
+                {guardrails.map((item) => (
+                  <div key={item} className="mt-1">{item}</div>
+                ))}
+              </div>
+            </div>
+          </div>
           <p className="mt-1 max-w-3xl text-sm leading-relaxed text-[#8892A4]">
-            This planner discovers what exists on this PC right now, remembers recurring space patterns, and separates safe cache cleanup from medium-risk rebuildable data and admin-only work.
+            Scan the drive, review the best candidates, and only run the items you want.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -264,10 +288,10 @@ export default function DeepCleanPlanner({ drives = [], showNotification }) {
                     : 'border-[#1E2433] bg-[#0A0F17] text-[#8892A4] hover:border-[#2A354A]'
                 }`}
               >
-                <div className="text-[11px] font-display font-semibold">{mode.label}</div>
-                <div className="mt-0.5 text-[9px] font-mono uppercase tracking-[0.16em] text-[#4A5568]">{mode.desc}</div>
-              </button>
-            ))}
+                  <div className="text-[11px] font-display font-semibold">{mode.label}</div>
+                  <div className="mt-0.5 text-[9px] font-mono uppercase tracking-[0.16em] text-[#4A5568]">{mode.desc}</div>
+                </button>
+              ))}
           </div>
 
           {!scan && <ScanStage active={scanning} />}
@@ -315,7 +339,6 @@ export default function DeepCleanPlanner({ drives = [], showNotification }) {
                   <div className="min-w-0">
                     <div className="text-sm font-display font-semibold text-[#F8FAFC]">{scan.planner?.headline}</div>
                     <p className="mt-2 text-[12px] leading-relaxed text-[#9AA6BA]">{scan.planner?.summary}</p>
-                    <p className="mt-2 text-[11px] leading-relaxed text-[#6D7A90]">{scan.planner?.memory_note}</p>
                   </div>
                 </div>
               </div>
@@ -373,25 +396,6 @@ export default function DeepCleanPlanner({ drives = [], showNotification }) {
         </div>
 
         <div className="space-y-4">
-          <ScanStage active={scanning} />
-          <div className="rounded-3xl border border-[#1E2433] bg-[#0A0F17] p-4">
-            <div className="flex items-center gap-2 text-[10px] font-mono uppercase tracking-[0.18em] text-[#6D7A90]">
-              <AlertTriangle size={13} className="text-[#FFD166]" />
-              Guardrails
-            </div>
-            <div className="mt-3 space-y-2">
-              {(scan?.planner?.guardrails || [
-                'Personal folders are review-only.',
-                'Windows component stores are blocked.',
-                'Cache paths are discovered dynamically.',
-              ]).map((item) => (
-                <div key={item} className="rounded-2xl border border-[#1E2433] bg-[#090D13] px-3 py-2 text-[11px] leading-relaxed text-[#8892A4]">
-                  {item}
-                </div>
-              ))}
-            </div>
-          </div>
-
           {scan?.top_areas?.length > 0 && (
             <div className="rounded-3xl border border-[#1E2433] bg-[#0A0F17] p-4">
               <div className="text-[10px] font-mono uppercase tracking-[0.18em] text-[#6D7A90]">Biggest sampled areas</div>

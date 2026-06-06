@@ -45,7 +45,7 @@ export default function EventViewer() {
   }, [eventLog, query])
 
   return (
-    <div className="space-y-5 animate-fade-in max-w-5xl">
+    <div className="w-full space-y-5 animate-fade-in">
       <div className="flex items-center justify-between gap-4 flex-wrap">
         <div>
           <div className="text-[10px] font-mono text-[#00F5D4]">// EVENT VIEWER</div>

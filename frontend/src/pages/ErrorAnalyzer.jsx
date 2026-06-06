@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Search, Loader2, Copy, CheckCheck, ChevronRight, Terminal, ImagePlus, Trash2, ExternalLink, FolderOpen, Wrench, Play } from 'lucide-react'
+import { Search, Loader2, Copy, CheckCheck, ChevronRight, Terminal, ImagePlus, Trash2, ExternalLink, FolderOpen, Wrench, Play, Info, FileText, ChevronDown } from 'lucide-react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import SeverityBadge from '../components/SeverityBadge'
 import {
@@ -18,6 +18,10 @@ function isPackagedDesktopApp() {
 
 async function getTauriDialogApi() {
   return import('@tauri-apps/api/dialog')
+}
+
+async function getTauriFsApi() {
+  return import('@tauri-apps/api/fs')
 }
 
 function looksLikeBackendStartupIssue(message) {
@@ -123,10 +127,11 @@ function normalizeShortcutContext(capture = {}) {
   }
 }
 
-function buildAnalyzerContext({ shortcutContext = null, selectedExecutablePath = '', typedNote = '' } = {}) {
+function buildAnalyzerContext({ shortcutContext = null, selectedExecutablePath = '', selectedLogPath = '', typedNote = '' } = {}) {
   const parts = []
   const note = String(typedNote || '').trim()
   const exePath = String(selectedExecutablePath || '').trim()
+  const logPath = String(selectedLogPath || '').trim()
 
   if (shortcutContext?.windowTitle) {
     parts.push(`Window title: ${shortcutContext.windowTitle}`)
@@ -139,6 +144,9 @@ function buildAnalyzerContext({ shortcutContext = null, selectedExecutablePath =
     parts.push(`Executable path: ${shortcutContext.processPath}`)
   } else if (exePath) {
     parts.push(`Executable path: ${exePath}`)
+  }
+  if (logPath) {
+    parts.push(`Log file: ${logPath}`)
   }
   if (shortcutContext?.processPathSource) {
     parts.push(`Path source: ${shortcutContext.processPathSource}`)
@@ -164,6 +172,12 @@ const EXAMPLE_ERRORS = [
   "'java' is not recognized as an internal or external command",
   'Wi-Fi connected but no internet access',
   'This app cannot access your camera',
+]
+const ANALYZER_ROTATING_EXAMPLES = [
+  'Drop in a crash dialog, startup failure, or exact Windows error text.',
+  'Try a launcher log, stack trace, or install failure report.',
+  'Paste a screenshot note and let Ctrl+U fill the window context.',
+  'Select an EXE or log file first when the issue belongs to one app.',
 ]
 const DLL_REPAIR_PATTERN = /\b(?:\.dll|entry point|dynamic link library|mss32|miles sound)\b/i
 const ANALYSIS_STAGES = [
@@ -193,16 +207,34 @@ export default function ErrorAnalyzer() {
   const [pastedImage, setPastedImage] = useState(null)
   const [shortcutContext, setShortcutContext] = useState(null)
   const [selectedExecutablePath, setSelectedExecutablePath] = useState('')
+  const [selectedLogPath, setSelectedLogPath] = useState('')
+  const [selectedLogLabel, setSelectedLogLabel] = useState('')
+  const [sourceAction, setSourceAction] = useState('manual')
+  const [exampleIndex, setExampleIndex] = useState(0)
+  const [inputFocused, setInputFocused] = useState(false)
   const consumedShortcutRef = useRef(null)
   const intelligenceRequestRef = useRef(0)
   const shortcutHelpText = isPackagedDesktopApp()
-    ? 'Shortcut help: `Ctrl+1..9` switches workspace tabs, and `Ctrl+U` captures the active window straight into Analyzer.'
-    : 'Shortcut help: `Ctrl+1..9` switches workspace tabs, and `Ctrl+U` captures a selected window or screen straight into Analyzer.'
+    ? 'Ctrl+U captures the active window straight into Analyzer.'
+    : 'Ctrl+U captures a selected window or screen straight into Analyzer.'
+  const analyzerInfoText = `Issue Analyzer turns pasted error text, screenshots, logs, and app context into a guided diagnosis. ${shortcutHelpText}`
   const resultTargetExecutablePath = String(result?.targetExecutablePath || selectedExecutablePath || '').trim()
+  const showAnimatedExample = !errorText && !inputFocused
+  const issueInputPlaceholder = showAnimatedExample
+    ? ''
+    : 'Paste the error text, crash log snippet, or a short note about the screenshot...'
   const resultLooksLikeDllRepair = useMemo(() => {
     const haystack = `${result?.errorMessage || ''}\n${result?.explanation || ''}\n${result?.fix || ''}`
     return DLL_REPAIR_PATTERN.test(haystack)
   }, [result])
+
+  useEffect(() => {
+    if (!showAnimatedExample) return undefined
+    const timer = window.setInterval(() => {
+      setExampleIndex((current) => (current + 1) % ANALYZER_ROTATING_EXAMPLES.length)
+    }, 2800)
+    return () => window.clearInterval(timer)
+  }, [showAnimatedExample])
 
   useEffect(() => {
     if (!loading) {
@@ -269,6 +301,72 @@ export default function ErrorAnalyzer() {
     }
   }
 
+  async function chooseLogFile() {
+    if (!isPackagedDesktopApp()) {
+      showNotification('Log-file selection is available in the packaged desktop app.', 'error')
+      return
+    }
+
+    try {
+      const { open } = await getTauriDialogApi()
+      const selected = await open({
+        multiple: false,
+        directory: false,
+        filters: [
+          { name: 'Logs', extensions: ['log', 'txt', 'json', 'xml', 'dmp', 'mdmp'] },
+          { name: 'All files', extensions: ['*'] },
+        ],
+      })
+
+      if (typeof selected !== 'string' || !selected.trim()) return
+
+      const path = selected.trim()
+      const { readTextFile } = await getTauriFsApi()
+      let fileText = ''
+      try {
+        fileText = await readTextFile(path)
+      } catch {
+        fileText = ''
+      }
+
+      const normalizedText = String(fileText || '').replace(/\0/g, '').trim()
+      const limitedText = normalizedText ? normalizedText.slice(0, 20000) : ''
+      const fileName = path.split(/[/\\]/).pop() || path
+
+      setSelectedLogPath(path)
+      setSelectedLogLabel(fileName)
+      if (limitedText) {
+        setErrorText(limitedText)
+        showNotification('Log file loaded into the analyzer. Review the text and run analysis when ready.')
+      } else {
+        showNotification('Log file selected. This file could not be previewed as plain text, but the path is now attached as context.')
+      }
+    } catch (error) {
+      showNotification(error.message || 'Could not open the log-file picker.', 'error')
+    }
+  }
+
+  function clearSelectedSources() {
+    setSelectedExecutablePath('')
+    setSelectedLogPath('')
+    setSelectedLogLabel('')
+    setShortcutContext(null)
+    setPastedImage(null)
+    showNotification('Analyzer sources cleared.')
+  }
+
+  useEffect(() => {
+    if (sourceAction === 'manual') return
+    if (sourceAction === 'exe') {
+      void chooseExecutable()
+    } else if (sourceAction === 'log') {
+      void chooseLogFile()
+    } else if (sourceAction === 'clear') {
+      clearSelectedSources()
+    }
+    setSourceAction('manual')
+  }, [sourceAction])
+
   const tryResolveExecutablePath = useCallback(async (contextCandidate = null) => {
     const context = contextCandidate || shortcutContext
     const existingPath = String(context?.processPath || selectedExecutablePath || '').trim()
@@ -322,6 +420,7 @@ export default function ErrorAnalyzer() {
         ? buildAnalyzerContext({
           shortcutContext: contextOverride || shortcutContext,
           selectedExecutablePath: executablePathOverride || selectedExecutablePath,
+          selectedLogPath,
           typedNote: trimmedText,
         })
         : ''
@@ -347,6 +446,7 @@ export default function ErrorAnalyzer() {
       const enrichedData = {
         ...data,
         targetExecutablePath: resolvedExecutablePath || data.targetExecutablePath || '',
+        targetLogPath: selectedLogPath,
         shortcutContext: contextOverride || shortcutContext || null,
       }
 
@@ -380,6 +480,7 @@ export default function ErrorAnalyzer() {
       const enrichedFallback = {
         ...fallback,
         targetExecutablePath: String(executablePathOverride || selectedExecutablePath || '').trim(),
+        targetLogPath: selectedLogPath,
         shortcutContext: contextOverride || shortcutContext || null,
       }
       setResult(enrichedFallback)
@@ -389,7 +490,7 @@ export default function ErrorAnalyzer() {
     } finally {
       setLoading(false)
     }
-  }, [navigate, prependHistoryEntry, selectedExecutablePath, setCurrentAnalysis, shortcutContext, showNotification, tryResolveExecutablePath])
+  }, [navigate, prependHistoryEntry, selectedExecutablePath, selectedLogPath, setCurrentAnalysis, shortcutContext, showNotification, tryResolveExecutablePath])
 
   useEffect(() => {
     const shortcutCapture = location.state?.shortcutCapture
@@ -562,19 +663,58 @@ export default function ErrorAnalyzer() {
   }, [result, resultTargetExecutablePath])
 
   return (
-    <div className="space-y-5 animate-fade-in max-w-3xl">
-      <div className="text-[10px] font-mono text-[#00F5D4]">// ISSUE ANALYZER</div>
+    <div className="w-full space-y-5 animate-fade-in">
+      <div className="flex items-start justify-between gap-4 flex-wrap">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2">
+            <div className="text-xl font-display font-bold text-[#E8ECF4]">Issue Analyzer</div>
+            <div className="group relative">
+              <button
+                type="button"
+                className="flex h-6 w-6 items-center justify-center rounded-full border border-[#00F5D4]/26 bg-[#081118] text-[#00F5D4] shadow-[0_0_0_1px_rgba(0,245,212,0.04)] transition-colors hover:border-[#00F5D4]/44 hover:bg-[#0A171D]"
+                aria-label="What Issue Analyzer does"
+              >
+                <Info size={12} />
+              </button>
+              <div className="pointer-events-none invisible absolute left-full top-1/2 z-20 ml-3 w-[300px] max-w-[80vw] -translate-y-1/2 rounded-2xl border border-[#1E2433] bg-[#091018] px-3 py-3 text-[10px] font-mono leading-relaxed text-[#B8C4D8] opacity-0 shadow-[0_18px_46px_rgba(0,0,0,0.42)] transition-all duration-150 group-hover:visible group-hover:opacity-100 group-hover:translate-y-[-50%]">
+                {analyzerInfoText}
+              </div>
+            </div>
+          </div>
+          <div className="mt-1 text-sm text-[#8892A4]">Parse text, screenshots, logs, and app context into a guided diagnosis.</div>
+        </div>
+      </div>
 
       <div className="card p-5 space-y-4" onPaste={handlePaste}>
-        <div className="flex items-center gap-2 mb-1">
-          <Terminal size={14} className="text-[#00F5D4]" />
-          <span className="text-sm font-display font-semibold text-[#E8ECF4]">Describe the Windows Issue</span>
-        </div>
-        <div className="text-[10px] font-mono text-[#4A5568]">
-          {shortcutHelpText}
+        <div className="flex items-start justify-between gap-4 flex-wrap">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-2 mb-1">
+              <Terminal size={14} className="text-[#00F5D4]" />
+              <span className="text-sm font-display font-semibold text-[#E8ECF4]">Describe the Windows Issue</span>
+            </div>
+            <div className="text-[11px] text-[#6D7A90]">Paste the issue, then add EXE or log context if needed.</div>
+          </div>
+
+          <label className="analyzer-source-select">
+            <span className="analyzer-source-label">Analysis source</span>
+            <div className="analyzer-source-shell">
+              <select
+                value={sourceAction}
+                onChange={(event) => setSourceAction(event.target.value)}
+                className="analyzer-source-input"
+                title="Choose how to add analyzer context"
+              >
+                <option value="manual">Type issue</option>
+                <option value="exe">Select EXE</option>
+                <option value="log">Select log</option>
+                <option value="clear">Clear sources</option>
+              </select>
+              <ChevronDown size={13} className="text-[#6D7A90]" />
+            </div>
+          </label>
         </div>
 
-        <div className="flex gap-2 flex-wrap">
+        <div className="flex gap-2 flex-wrap items-center">
           {['Auto', 'Windows', 'Installer', 'Network', 'Performance', 'Drivers', 'Privacy'].map((lang) => (
             <button
               key={lang}
@@ -587,30 +727,53 @@ export default function ErrorAnalyzer() {
               {lang}
             </button>
           ))}
-          <button
-            onClick={chooseExecutable}
-            className="text-[10px] font-mono px-2.5 py-1 rounded border border-[#1E2433] text-[#8892A4] hover:border-[#00F5D4]/30 hover:text-[#00F5D4] transition-colors inline-flex items-center gap-1.5"
-          >
-            <FolderOpen size={11} />
-            Select EXE
-          </button>
         </div>
 
-        {selectedExecutablePath && (
-          <div className="rounded-lg border border-[#1E2433] bg-[#0A0C10] px-3 py-2">
-            <div className="text-[10px] font-mono text-[#4A5568] mb-1">TARGET EXECUTABLE</div>
-            <div className="text-[11px] font-mono text-[#E8ECF4] break-all">{selectedExecutablePath}</div>
+        {(selectedExecutablePath || selectedLogPath) && (
+          <div className="flex flex-wrap gap-2">
+            {selectedExecutablePath && (
+              <div className="inline-flex max-w-full items-center gap-2 rounded-xl border border-[#00F5D4]/22 bg-[#00F5D4]/8 px-3 py-2">
+                <FolderOpen size={12} className="text-[#00F5D4] shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-[9px] font-mono uppercase tracking-[0.18em] text-[#4A5568]">Executable</div>
+                  <div className="text-[11px] font-mono text-[#E8ECF4] break-all">{selectedExecutablePath}</div>
+                </div>
+              </div>
+            )}
+            {selectedLogPath && (
+              <div className="inline-flex max-w-full items-center gap-2 rounded-xl border border-[#4F8CFF]/22 bg-[#4F8CFF]/8 px-3 py-2">
+                <FileText size={12} className="text-[#4F8CFF] shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-[9px] font-mono uppercase tracking-[0.18em] text-[#4A5568]">Log file</div>
+                  <div className="text-[11px] font-mono text-[#E8ECF4] break-all">{selectedLogLabel || selectedLogPath}</div>
+                </div>
+              </div>
+            )}
           </div>
         )}
 
-        <textarea
-          value={errorText}
-          onChange={(event) => setErrorText(event.target.value)}
-          onPaste={handlePaste}
-          placeholder="Paste the error text here, or add a short note for the screenshot / selected EXE..."
-          rows={6}
-          className="w-full bg-[#0A0C10] border border-[#1E2433] rounded-lg px-4 py-3 text-xs font-mono text-[#E8ECF4] placeholder-[#4A5568] outline-none focus:border-[#00F5D4]/40 resize-none transition-colors leading-relaxed"
-        />
+        <div className="relative">
+          {showAnimatedExample && (
+            <div className="pointer-events-none absolute left-4 right-4 top-4 z-[3] flex max-w-[calc(100%-2rem)] items-center gap-2 overflow-hidden">
+              <span className="rounded-full border border-[#1E2433] bg-[#0D1118]/92 px-2 py-1 text-[9px] font-mono uppercase tracking-[0.18em] text-[#00F5D4]">Try</span>
+              <span key={exampleIndex} className="composer-example-cycle">
+                {ANALYZER_ROTATING_EXAMPLES[exampleIndex]}
+              </span>
+            </div>
+          )}
+          <textarea
+            value={errorText}
+            onFocus={() => setInputFocused(true)}
+            onBlur={() => setInputFocused(false)}
+            onChange={(event) => setErrorText(event.target.value)}
+            onPaste={handlePaste}
+            placeholder={issueInputPlaceholder}
+            rows={6}
+            className={`relative z-[2] w-full bg-[#0A0C10] border border-[#1E2433] rounded-lg px-4 text-xs font-mono text-[#E8ECF4] placeholder-[#4A5568] outline-none focus:border-[#00F5D4]/40 resize-none transition-colors leading-relaxed ${
+              showAnimatedExample ? 'pb-3 pt-12' : 'py-3'
+            }`}
+          />
+        </div>
 
         {pastedImage && (
           <div className="rounded-lg border border-[#1E2433] bg-[#0A0C10] p-3 space-y-3">
@@ -667,14 +830,17 @@ export default function ErrorAnalyzer() {
           </div>
         )}
 
-        <div>
-          <div className="text-[10px] text-[#4A5568] font-mono mb-2">QUICK EXAMPLES -&gt;</div>
-          <div className="flex flex-wrap gap-1.5">
+        <div className="rounded-2xl border border-[#1E2433] bg-[#0A0C10] px-3 py-3">
+          <div className="flex items-center justify-between gap-3 mb-2">
+            <div className="text-[10px] text-[#4A5568] font-mono tracking-[0.18em] uppercase">Quick examples</div>
+            <div className="text-[10px] font-mono text-[#4A5568]">Tap one to prefill the box</div>
+          </div>
+          <div className="grid gap-2 md:grid-cols-2 xl:grid-cols-4">
             {EXAMPLE_ERRORS.map((example) => (
               <button
                 key={example}
                 onClick={() => setErrorText(example)}
-                className="text-[10px] font-mono px-2 py-1 rounded border border-[#1E2433] text-[#4A5568] hover:text-[#8892A4] hover:border-[#2A3244] transition-colors truncate max-w-[320px]"
+                className="min-w-0 text-left text-[10px] font-mono px-2.5 py-2 rounded-lg border border-[#1E2433] text-[#6D7A90] hover:text-[#B7FFF5] hover:border-[#00F5D4]/25 hover:bg-[#00F5D4]/6 transition-colors truncate"
               >
                 {example}
               </button>
